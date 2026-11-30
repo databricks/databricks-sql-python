@@ -53,25 +53,6 @@ def __getattr__(name: str) -> Any:
 _OAUTH_AUTH_TYPES = ("databricks-oauth", "azure-oauth", "azure-sp-m2m")
 
 
-def _port_or_none(value: Any) -> Optional[int]:
-    """Validate ``_port``. A falsy value (None, 0, '', False) means the default, as on
-    Thrift (``port or 443``); a truthy value must be an integer between 1 and 65535.
-    """
-    if not value or (isinstance(value, str) and not value.strip()):
-        return None
-    text = (
-        str(value).strip()
-        if isinstance(value, (int, str)) and not isinstance(value, bool)
-        else ""
-    )
-    # isdigit with isascii rejects signs, whitespace and underscores that int() would accept.
-    if not (text.isascii() and text.isdigit()) or int(text) > 65535:
-        raise ValueError(
-            f"Invalid _port {value!r}: expected an integer between 1 and 65535"
-        )
-    return int(text) or None
-
-
 def _redact(value: str) -> str:
     """Keep only scheme and host[:port] of a URI or host string for an error message.
 
@@ -132,17 +113,16 @@ def _uri_host_and_path(uri: str) -> Tuple[str, str]:
 
 def _kernel_endpoint(
     server_hostname: str, http_path: str, kwargs: dict
-) -> Tuple[str, str, Optional[int]]:
+) -> Tuple[str, str, Any]:
     """Resolve the kernel ``(host, http_path, port)``. ``_connection_uri`` gives the host
     (with any port in it) and the path, and wins over ``_port``, so no port is passed.
-    Otherwise ``server_hostname`` and ``http_path`` pass through and ``_port`` is passed as
-    the kernel's ``port``, which applies it. ``None`` and the default 443 pass no port.
+    Otherwise ``server_hostname``, ``http_path`` and ``_port`` pass through as is: the
+    kernel validates the port and applies it to the host.
     """
     if kwargs.get("_connection_uri"):
         host, path = _uri_host_and_path(kwargs["_connection_uri"])
         return host, path, None
-    port = _port_or_none(kwargs.get("_port"))
-    return server_hostname, http_path, None if port == 443 else port
+    return server_hostname, http_path, kwargs.get("_port")
 
 
 def _is_foreign_jwt(access_token: str, server_hostname: str) -> bool:

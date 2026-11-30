@@ -1205,26 +1205,11 @@ _P = "/sql/1.0/warehouses/abc"
 @pytest.mark.parametrize(
     "server, kwargs, expected_port",
     [
-        # A non-default _port is passed as port=; server_hostname is passed unchanged.
+        # _port and server_hostname reach the kernel as is; the kernel validates both.
         ("h.io", {"_port": 8443}, 8443),
-        ("h.io", {"_port": "8443"}, 8443),
-        ("h.io", {"_port": 1}, 1),
-        ("h.io", {"_port": 65535}, 65535),
-        ("[::1]", {"_port": 8443}, 8443),
-        ("h.io:8443", {"_port": 8443}, 8443),
-        ("h.io/x", {"_port": 8443}, 8443),
-        ("", {"_port": 8443}, 8443),
-        # Unset, falsy and the default 443 pass no port, so the host is untouched.
+        ("h.io", {"_port": 443}, 443),
+        ("h.io:8443", {"_port": "bad"}, "bad"),
         ("h.io", {}, None),
-        ("h.io", {"_port": None}, None),
-        ("h.io", {"_port": ""}, None),
-        ("h.io", {"_port": "  "}, None),
-        ("h.io", {"_port": False}, None),
-        ("h.io", {"_port": 0}, None),
-        ("h.io", {"_port": "0"}, None),
-        ("h.io", {"_port": 443}, None),
-        ("h.io", {"_port": "443"}, None),
-        ("h.io:0", {}, None),
     ],
 )
 def test_kernel_endpoint_passes_host_unchanged_and_port_separately(
@@ -1271,12 +1256,6 @@ def test_connection_uri_only_resolves_host_and_path():
 @pytest.mark.parametrize(
     "kwargs, message",
     [
-        # The driver parses _port as an int in 1..65535 (falsy means the default).
-        ({"_port": -1}, "Invalid _port"),
-        ({"_port": 65536}, "Invalid _port"),
-        ({"_port": "abc"}, "Invalid _port"),
-        ({"_port": True}, "Invalid _port"),
-        ({"_port": 8443.5}, "Invalid _port"),
         # _connection_uri must be http(s) with a host and a warehouse path, no credentials.
         ({"_connection_uri": "d.io/sql/x"}, "Invalid _connection_uri"),
         ({"_connection_uri": "ftp://h.io/sql/x"}, "Invalid _connection_uri"),
@@ -1541,23 +1520,16 @@ def test_oauth_origin_message_omits_uri_query():
 @pytest.mark.parametrize(
     "conn_kwargs, expected_host, expected_path, expected_port",
     [
-        # _port reaches the kernel client as port=; server_hostname is unchanged.
+        # _port reaches the kernel client as is; server_hostname is unchanged.
         (
             {"server_hostname": "h.io", "http_path": _P, "_port": 8443},
             "h.io",
             _P,
             8443,
         ),
-        (
-            {"server_hostname": "h.io", "http_path": _P, "_port": "8443"},
-            "h.io",
-            _P,
-            8443,
-        ),
-        # Unset, falsy and 443 send no port.
+        ({"server_hostname": "h.io", "http_path": _P, "_port": 443}, "h.io", _P, 443),
+        # Unset sends no port.
         ({"server_hostname": "h.io", "http_path": _P}, "h.io", _P, None),
-        ({"server_hostname": "h.io", "http_path": _P, "_port": 443}, "h.io", _P, None),
-        ({"server_hostname": "h.io", "http_path": _P, "_port": 0}, "h.io", _P, None),
         # _connection_uri supplies the host (with its port) and the path; no port.
         (
             {
