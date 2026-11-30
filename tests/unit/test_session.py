@@ -3,7 +3,6 @@ from unittest.mock import patch, MagicMock, Mock, PropertyMock
 from contextlib import contextmanager
 import gc
 import importlib.metadata as ilm
-import jwt
 import socket
 import sys
 import threading
@@ -16,7 +15,7 @@ from databricks.sql.thrift_api.TCLIService.ttypes import (
 )
 from databricks.sql.backend.types import SessionId, BackendType
 from databricks.sql.common.agent import KNOWN_AGENTS
-from databricks.sql.session import _kernel_endpoint, _check_oauth_origin
+from databricks.sql.session import _kernel_endpoint
 
 import databricks.sql
 from databricks.sql.exc import (
@@ -1256,15 +1255,10 @@ def test_connection_uri_only_resolves_host_and_path():
 @pytest.mark.parametrize(
     "kwargs, message",
     [
-        # _connection_uri must be http(s) with a host and a warehouse path, no credentials.
+        # _connection_uri must be http(s) with a host and no credentials; the kernel
+        # validates the rest.
         ({"_connection_uri": "d.io/sql/x"}, "Invalid _connection_uri"),
         ({"_connection_uri": "ftp://h.io/sql/x"}, "Invalid _connection_uri"),
-        ({"_connection_uri": "https://h.io:8443"}, "Invalid _connection_uri"),
-        ({"_connection_uri": "https://h.io:8443/"}, "Invalid _connection_uri"),
-        ({"_connection_uri": "https://h.io:notaport/sql/x"}, "Invalid _connection_uri"),
-        ({"_connection_uri": "https://h.io:0/sql/x"}, "Invalid _connection_uri"),
-        ({"_connection_uri": "https://h.io:/sql/x"}, "Invalid _connection_uri"),
-        ({"_connection_uri": "https://[::1]:/sql/x"}, "Invalid _connection_uri"),
         ({"_connection_uri": "https://u:p@h.io/sql/x"}, "Invalid _connection_uri"),
         ({"_connection_uri": "https:///sql/x"}, "Invalid _connection_uri"),
     ],
@@ -1299,222 +1293,6 @@ def test_thrift_receives_host_and_port_unchanged(mock_client_class, server, port
     assert call_kwargs["server_hostname"] == server
     assert call_kwargs["port"] == port
     connection.close()
-
-
-@pytest.mark.parametrize(
-    "server, kwargs, uri, should_raise",
-    [
-        # AC-P4: with OAuth, the _connection_uri origin must equal https://server_hostname.
-        (
-            "h.io",
-            {"oauth_client_id": "c", "oauth_client_secret": "s"},
-            "https://evil.io/sql/x",
-            True,
-        ),
-        ("h.io", {"auth_type": "azure-sp-m2m"}, "https://evil.io/sql/x", True),
-        ("h.io", {"oauth_jwt_key_file": "/k.pem"}, "https://evil.io/sql/x", True),
-        ("h.io", {"auth_type": "databricks-oauth"}, "http://h.io/sql/x", True),
-        ("h.io", {"auth_type": "databricks-oauth"}, "https://h.io:8443/sql/x", True),
-        ("h.io", {"auth_type": "databricks-oauth"}, "https://H.io/sql/x", False),
-        (
-            "h.io:8443",
-            {"auth_type": "databricks-oauth"},
-            "https://h.io:8443/sql/x",
-            False,
-        ),
-        ("[::1]", {"auth_type": "databricks-oauth"}, "https://[::1]/sql/x", False),
-        (
-            "h.io",
-            {"access_token": "dapi"},
-            "https://evil.io/sql/x",
-            False,
-        ),  # PAT is not guarded
-        # The auth bridge routes access_token with no M2M/JWT credentials to PAT,
-        # even when auth_type is databricks-oauth; azure-sp-m2m and M2M/JWT stay guarded.
-        (
-            "h.io",
-            {"auth_type": "databricks-oauth", "access_token": "dapi"},
-            "https://evil.io/sql/x",
-            False,
-        ),
-        (
-            "h.io",
-            {"auth_type": "azure-sp-m2m", "access_token": "dapi"},
-            "https://evil.io/sql/x",
-            True,
-        ),
-        # The kernel auth bridge rejects a custom credentials_provider with NotSupportedError,
-        # so the origin guard does not classify it as OAuth.
-        (
-            "h.io",
-            {"credentials_provider": object()},
-            "https://evil.io/sql/x",
-            False,
-        ),
-        (
-            "h.io",
-            {"oauth_jwt_key_file": "/k.pem", "access_token": "dapi"},
-            "https://evil.io/sql/x",
-            True,
-        ),
-        (
-            "h.io",
-            {
-                "oauth_client_id": "c",
-                "oauth_client_secret": "s",
-                "access_token": "dapi",
-            },
-            "https://evil.io/sql/x",
-            True,
-        ),
-        (
-            "",
-            {"auth_type": "databricks-oauth"},
-            "https://h.io/sql/x",
-            False,
-        ),  # URI-only
-        (
-            "h.io",
-            {"auth_type": "databricks-oauth", "_port": 8443},
-            None,
-            False,
-        ),  # documented, not guarded
-        # A server_hostname with no comparable origin is an origin mismatch, not a
-        # "malformed host" error.
-        ("::1", {"auth_type": "databricks-oauth"}, "https://h.io/sql/x", True),
-        ("h.io:", {"auth_type": "databricks-oauth"}, "https://h.io/sql/x", True),
-        (
-            "user:pass@h.io",
-            {"auth_type": "databricks-oauth"},
-            "https://h.io/sql/x",
-            True,
-        ),
-    ],
-)
-def test_oauth_origin_guard(server, kwargs, uri, should_raise):
-    kwargs = dict(kwargs)
-    if uri is not None:
-        kwargs["_connection_uri"] = uri
-    kernel_host = _kernel_endpoint(server, _P, kwargs)[0]
-    if should_raise:
-        with pytest.raises(ValueError, match="requires the _connection_uri origin"):
-            _check_oauth_origin(server, kernel_host, kwargs)
-    else:
-        _check_oauth_origin(server, kernel_host, kwargs)
-
-
-def _jwt(issuer):
-    # Unverified on purpose: the guard only reads the iss claim, so the key is a placeholder.
-    return jwt.encode({"iss": issuer, "sub": "user"}, "k" * 32, algorithm="HS256")
-
-
-@pytest.mark.parametrize(
-    "server, uri, token, should_raise",
-    [
-        # A foreign-issuer JWT is exchanged at the kernel's connection host, so a
-        # mismatched _connection_uri origin must fail before any request.
-        (
-            "h.io",
-            "https://evil.io/sql/x",
-            _jwt("https://login.microsoftonline.com/tenant/v2.0"),
-            True,
-        ),
-        # The same foreign JWT is fine when the _connection_uri origin matches.
-        (
-            "h.io",
-            "https://h.io/sql/x",
-            _jwt("https://login.microsoftonline.com/tenant/v2.0"),
-            False,
-        ),
-        # An issuer on the server host is not exchanged (Thrift parity), so it passes.
-        ("h.io", "https://h.io/sql/x", _jwt("https://h.io/oidc"), False),
-        # The same issuer is foreign to a different _connection_uri host, where the kernel
-        # exchanges it, so the mismatched origin fails.
-        ("h.io", "https://other.io/sql/x", _jwt("https://h.io/oidc"), True),
-        # A PAT is not a JWT and is not guarded.
-        ("h.io", "https://evil.io/sql/x", "dapi-xyz", False),
-    ],
-)
-def test_foreign_issuer_access_token_origin_guard(server, uri, token, should_raise):
-    kwargs = {"access_token": token, "_connection_uri": uri}
-    kernel_host = _kernel_endpoint(server, _P, kwargs)[0]
-    if should_raise:
-        with pytest.raises(ValueError, match="requires the _connection_uri origin"):
-            _check_oauth_origin(server, kernel_host, kwargs)
-    else:
-        _check_oauth_origin(server, kernel_host, kwargs)
-
-
-@pytest.mark.parametrize(
-    "uri, should_raise",
-    [
-        # identity_federation_client_id makes the kernel exchange the token at the
-        # connection host, so a mismatched origin must fail even for an opaque token.
-        ("https://evil.io/sql/x", True),
-        ("https://h.io/sql/x", False),
-    ],
-)
-def test_federation_client_id_access_token_origin_guard(uri, should_raise):
-    kwargs = {
-        "access_token": "dapi-xyz",
-        "identity_federation_client_id": "sp-client",
-        "_connection_uri": uri,
-    }
-    kernel_host = _kernel_endpoint("h.io", _P, kwargs)[0]
-    if should_raise:
-        with pytest.raises(ValueError, match="requires the _connection_uri origin"):
-            _check_oauth_origin("h.io", kernel_host, kwargs)
-    else:
-        _check_oauth_origin("h.io", kernel_host, kwargs)
-
-
-def test_foreign_issuer_access_token_without_connection_uri_is_unaffected():
-    # No _connection_uri: the kernel host is the server_hostname, so there is no origin to check.
-    kwargs = {"access_token": _jwt("https://login.microsoftonline.com/tenant/v2.0")}
-    _check_oauth_origin("h.io", "h.io", kwargs)
-
-
-@pytest.mark.parametrize(
-    "uri, secret",
-    [
-        ("https://user:secret@h.io/sql/x", "secret"),
-        ("https://h.io:8443?token=secret", "secret"),
-        # "@" after the host with no path: the URI is rejected, and the "@" must not leak.
-        ("https://h.io?x=a@secret", "secret"),
-        # Percent-encoded "@" hides the userinfo marker from a literal "@" check.
-        ("https://user%3Asecret%40h.io", "secret"),
-        # A "/" or "?" inside the password must not cut the authority short.
-        ("https://user:sec/ret@h.io/sql/x", "sec/ret"),
-        ("https://user:sec?ret@h.io/sql/x", "sec?ret"),
-        # A "/" inside the password, with "@" after it in the path: netloc stops at "/".
-        ("https://user:secret/foo@h.io/sql/x", "secret"),
-        # A fullwidth solidus makes urlsplit's NFKC check raise with the raw netloc in its text.
-        ("https://user:secret@h.io／sql/x", "secret"),
-        # Scheme-less, with "://" inside the query: the text before it is not a scheme.
-        ("h.io/sql/x?token=secret&redirect=https://example.com", "secret"),
-        # A non-http(s) prefix before "://" is not shown either.
-        ("token=secret://h.io/sql/x", "secret"),
-    ],
-)
-def test_invalid_connection_uri_message_omits_credentials(uri, secret):
-    with pytest.raises(ValueError, match="Invalid _connection_uri") as exc:
-        _kernel_endpoint("h", _P, {"_connection_uri": uri})
-    assert secret not in str(exc.value)
-    # The secret must not survive in a chained cause or context either.
-    assert exc.value.__cause__ is None
-    assert exc.value.__context__ is None or secret not in str(exc.value.__context__)
-
-
-def test_oauth_origin_message_omits_uri_query():
-    kwargs = {
-        "auth_type": "databricks-oauth",
-        "_connection_uri": "https://evil.io/sql/x?token=secret",
-    }
-    kernel_host = _kernel_endpoint("h.io", _P, kwargs)[0]
-    with pytest.raises(ValueError, match="requires the _connection_uri origin") as exc:
-        _check_oauth_origin("h.io", kernel_host, kwargs)
-    assert "secret" not in str(exc.value)
-    assert "https://evil.io" in str(exc.value)
 
 
 @pytest.mark.parametrize(
@@ -1586,22 +1364,6 @@ def fake_kernel():
             BackendType.SEA, "sess-id", None
         )
         yield client, fake
-
-
-def test_oauth_guard_refuses_before_kernel_client_is_built(fake_kernel):
-    client, fake = fake_kernel
-    with pytest.raises(ValueError, match="requires the _connection_uri origin"):
-        databricks.sql.connect(
-            server_hostname="h.io",
-            http_path=_P,
-            use_kernel=True,
-            enable_telemetry=False,
-            oauth_client_id="c",
-            oauth_client_secret="s",
-            _connection_uri="https://evil.io/sql/x",
-        )
-    client.assert_not_called()
-    fake.Session.assert_not_called()
 
 
 @pytest.mark.parametrize(

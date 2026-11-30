@@ -1,7 +1,7 @@
 # Release History
 
 # Unreleased
-- Honor `_port` and `_connection_uri` on kernel connections (`use_kernel=True`), as Thrift does; with OAuth, a `_connection_uri` on a different host than `server_hostname` raises `ValueError`. Requires a databricks-sql-kernel release that includes databricks/databricks-sql-kernel#505.
+- Honor `_port` and `_connection_uri` on kernel connections (`use_kernel=True`), as Thrift does. Requires a databricks-sql-kernel release that includes databricks/databricks-sql-kernel#505.
 - Speed up `fetchone()`, `fetchmany()` and `fetchall()` by building each result `Row` with fewer Python calls. The rows are unchanged. Large results and many concurrent cursors in one process benefit most.
 
 # 4.10.0 (2026-11-24)
