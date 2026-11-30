@@ -586,6 +586,25 @@ def test_open_session_sends_no_port_kwarg_without_a_port(monkeypatch):
     assert captured["host"] == "example.cloud.databricks.com"
 
 
+def test_open_session_port_on_a_kernel_without_port_raises_not_supported(
+    monkeypatch,
+):
+    def fake_session_without_port(host, http_path, *, enable_geospatial_support=False):
+        raise AssertionError("must not construct a session")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session_without_port)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        port=8443,
+    )
+
+    with pytest.raises(NotSupportedError, match="newer databricks-sql-kernel"):
+        c.open_session(session_configuration=None, catalog=None, schema=None)
+
+
 def test_open_session_passes_phase_7_telemetry_kwargs_to_kernel(monkeypatch):
     """Kernel telemetry phase 7 added binding/runtime identity and
     telemetry config kwargs to ``databricks_sql_kernel.Session``."""

@@ -491,7 +491,14 @@ class KernelDatabricksClient(DatabricksClient):
                 self._enable_geospatial_support
             )
             # The kernel validates the port and applies it to the host; unset sends nothing.
-            port_kwargs = {} if self._port is None else {"port": self._port}
+            port_kwargs: Dict[str, Any] = {}
+            if self._port is not None:
+                if not _kernel_session_accepts_kwarg("port"):
+                    raise NotSupportedError(
+                        "_port requires a newer databricks-sql-kernel wheel "
+                        "that accepts a connection port."
+                    )
+                port_kwargs["port"] = self._port
             max_connections_kwargs: Dict[str, Any] = {}
             if _kernel_session_accepts_kwarg("max_connections"):
                 max_connections_kwargs["max_connections"] = self._max_connections
