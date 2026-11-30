@@ -117,7 +117,7 @@ to change without notice.
 | `_socket_timeout`                    | `float` (s) |   ✅   |   ✅   | `900` (Thrift); `120` (kernel) | Thrift: socket send/recv/connect timeout. Kernel: total HTTP request deadline from connect through response-body completion. A positive value is forwarded; unset or `0` selects the kernel's 120s default. On the kernel path, `0` is neither unlimited nor an immediate timeout. |
 | `_pool_connections`                  | `int`       |   ⚠️   |   ❌   | `10`          | Number of pools in the shared Python HTTP client. On Thrift this affects auxiliary auth/feature-flag/telemetry traffic, not the separate Thrift query transport. Kernel-owned network traffic does not use this client. |
 | `_pool_maxsize`                      | `int`       |   ⚠️   |   ⚠️   | `20` (Python); `100` (kernel when unset) | Max idle connections retained per host. It configures the shared Python client but not the Thrift query transport. With kernel ≥ 1.1.0, a positive value also configures the kernel's Rust HTTP pool. Unset or `0` keeps each client's default. |
-| `_proxy_auth_method`                 | `str`       |   ✅   |   ❌   | `None`        | `basic` or `negotiate` (Kerberos). Applied to both Thrift query traffic and the shared Python client. It is not forwarded to the kernel's Rust transport. See [`docs/proxy.md`](docs/proxy.md). |
+| `_proxy_auth_method`                 | `str`       |   ✅   |   ✅   | `None`        | `basic` or `negotiate` (Kerberos). Applied to both Thrift query traffic and the shared Python client. On Kernel, `negotiate` sends the system proxy and Kerberos tokens (from `requests-kerberos`) to the kernel and fails the connection if no token can be created; unset and `basic` keep the kernel's own environment-proxy handling. See [`docs/proxy.md`](docs/proxy.md). |
 | `_retry_stop_after_attempts_count`   | `int`       |   ✅   |   ✅   | `30`          | Max attempts in a retry sequence. Bounded to `[1, 60]` on Thrift; forwarded to the kernel's retry policy.                                       |
 | `_retry_stop_after_attempts_duration`| `float` (s) |   ✅   |   ⚠️   | `900`         | Max total wall-clock seconds spent retrying. Kernel rounds to whole seconds.                                                                    |
 | `_retry_delay_min`                   | `float` (s) |   ✅   |   ⚠️   | `1`           | Minimum backoff delay. Kernel rounds to whole seconds and floors a positive sub-second value at one second.                                     |
@@ -213,8 +213,7 @@ are forwarded when supported by the installed kernel binding.
    `_retry_dangerous_codes`, `_respect_server_retry_after_header`,
    `_retry_max_redirects`, `_enable_v3_retries`.
 8. `force_enable_telemetry`.
-9. `_pool_connections` and `_proxy_auth_method` do not configure the
-    kernel-owned network stack.
+9. `_pool_connections` does not configure the kernel-owned network stack.
 
 ### Supported on Kernel, missing / ignored on Thrift
 
@@ -231,7 +230,8 @@ are forwarded when supported by the installed kernel binding.
   Databricks OAuth U2M. Kernel requires an explicit U2M `auth_type` or another
   supported credential flow.
 - **Connection pooling / proxy**: `_pool_connections` configures only the
-  shared Python client and `_proxy_auth_method` is not forwarded to Kernel.
+  shared Python client. Of the `_proxy_auth_method` values, only `negotiate`
+  changes the kernel's proxy handling.
   `_pool_maxsize` also configures the kernel's Rust HTTP pool when positive and
   using kernel ≥ 1.1.0. A value of `0` is treated as unset: the Python client
   keeps 20 and the kernel keeps 100.
