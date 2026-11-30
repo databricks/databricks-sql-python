@@ -1400,6 +1400,11 @@ def _require_real_kernel_wheel(port_kwarg):
         ilm.version("databricks-sql-kernel")
     except ilm.PackageNotFoundError:
         pytest.skip("databricks-sql-kernel wheel not installed")
+    if not getattr(__import__("databricks_sql_kernel"), "__file__", None):
+        pytest.fail(
+            "databricks-sql-kernel is installed but sys.modules holds a stub "
+            "(no __file__); a unit-test fake is shadowing the real wheel."
+        )
     if port_kwarg:
         from databricks.sql.backend.kernel import client as kernel_client
 
