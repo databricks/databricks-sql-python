@@ -487,6 +487,19 @@ class TestKernelAuthProviderBypass:
         assert sess.feature_flags is None
         session_feature_flags.get_instance.assert_not_called()
 
+    def test_use_kernel_credentials_provider_builds_thrift_provider_chain(
+        self, session_feature_flags
+    ):
+        # A credentials_provider runs no OAuth flow, so the kernel path builds
+        # the same federation-wrapped chain as Thrift and hands it to the bridge.
+        provider = MagicMock()
+        sess, mock_get_provider = self._build_session(
+            credentials_provider=provider, access_token="dapi-xyz"
+        )
+        mock_get_provider.assert_called_once()
+        assert mock_get_provider.call_args.kwargs["credentials_provider"] is provider
+        assert sess.auth_provider is mock_get_provider.return_value
+
 
 class TestKernelTransportOptionsThreading:
     """The connector's retry and socket timeout kwargs must be forwarded
