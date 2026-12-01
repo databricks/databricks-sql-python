@@ -193,6 +193,10 @@ class Connection:
                 decision. This is an intentional divergence from the
                 Thrift/SEA paths, where an explicit ``True`` can still
                 be suppressed by the feature flag.
+
+                Kernel overrides: _port is passed to the kernel, which applies it to
+                the host. _connection_uri (https://host[:port]/path?query) sets host,
+                port, path and query, as on Thrift, and wins over _port.
             :param enable_geospatial_support: `bool`, optional (default is False)
                 Kernel backend only. Controls the public representation of
                 ``GEOMETRY`` and ``GEOGRAPHY`` result values. ``True`` returns
