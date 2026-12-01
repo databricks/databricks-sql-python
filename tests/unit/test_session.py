@@ -2,6 +2,11 @@ import pytest
 from unittest.mock import patch, MagicMock, Mock, PropertyMock
 from contextlib import contextmanager
 import gc
+import importlib.metadata as ilm
+import socket
+import sys
+import threading
+import types
 
 from databricks.sql.thrift_api.TCLIService.ttypes import (
     TOpenSessionResp,
@@ -10,14 +15,16 @@ from databricks.sql.thrift_api.TCLIService.ttypes import (
 )
 from databricks.sql.backend.types import SessionId, BackendType
 from databricks.sql.common.agent import KNOWN_AGENTS
+from databricks.sql.session import _kernel_endpoint
+
+import databricks.sql
 from databricks.sql.exc import (
     ReydenThriftUnsupportedError,
     DatabaseError,
+    NotSupportedError,
     OperationalError,
 )
 from databricks.sql.session import Session
-
-import databricks.sql
 
 
 class TestSession:
@@ -1184,3 +1191,358 @@ class TestReydenThriftFallback:
                 assert kwargs["auth_options"].get("auth_type") is None
             finally:
                 conn.close()
+
+
+# ---- kernel _port / _connection_uri resolution (use_kernel=True) ----
+# The kernel applies _port (host:port folding, IPv6 brackets, embedded-port rules, and
+# credential/path/query checks), so these tests cover only what the driver resolves:
+# the host, the port and the path that reach the kernel.
+
+_P = "/sql/1.0/warehouses/abc"
+
+
+@pytest.mark.parametrize(
+    "server, kwargs, expected_port",
+    [
+        # _port and server_hostname reach the kernel as is; the kernel validates both.
+        ("h.io", {"_port": 8443}, 8443),
+        ("h.io", {"_port": 443}, 443),
+        ("h.io:8443", {"_port": "bad"}, "bad"),
+        ("h.io", {}, None),
+    ],
+)
+def test_kernel_endpoint_passes_host_unchanged_and_port_separately(
+    server, kwargs, expected_port
+):
+    assert _kernel_endpoint(server, _P, kwargs) == (server, _P, expected_port)
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        # _connection_uri gives the host (with any port), the path and the query. It wins
+        # over _port, which is not passed.
+        (
+            {"_connection_uri": "https://d.io:8443/sql/1.0/warehouses/xyz"},
+            ("https://d.io:8443", "/sql/1.0/warehouses/xyz", None),
+        ),
+        (
+            {"_connection_uri": "https://h.io/sql/x?o=123"},
+            ("https://h.io", "/sql/x?o=123", None),
+        ),
+        (
+            {"_connection_uri": "http://h.io:8080/sql/x"},
+            ("http://h.io:8080", "/sql/x", None),
+        ),
+        (
+            {"_connection_uri": "https://d.io:9999/p", "_port": 8443},
+            ("https://d.io:9999", "/p", None),
+        ),
+    ],
+)
+def test_connection_uri_resolves_host_and_path_and_passes_no_port(kwargs, expected):
+    assert _kernel_endpoint("h.io", _P, kwargs) == expected
+
+
+def test_connection_uri_only_resolves_host_and_path():
+    assert _kernel_endpoint("", "", {"_connection_uri": "https://h.io/sql/x"}) == (
+        "https://h.io",
+        "/sql/x",
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        # _connection_uri must be http(s) with a host and no credentials; the kernel
+        # validates the rest.
+        ({"_connection_uri": "d.io/sql/x"}, "Invalid _connection_uri"),
+        ({"_connection_uri": "ftp://h.io/sql/x"}, "Invalid _connection_uri"),
+        ({"_connection_uri": "https://u:p@h.io/sql/x"}, "Invalid _connection_uri"),
+        ({"_connection_uri": "https:///sql/x"}, "Invalid _connection_uri"),
+    ],
+)
+def test_kernel_endpoint_rejects_driver_owned_inputs(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        _kernel_endpoint("h", _P, kwargs)
+
+
+@pytest.mark.parametrize(
+    "server, port",
+    [
+        ("h.io:8443", 443),
+        ("h.io", 8443),
+        ("h.io/x", 8443),
+        ("h.io", ""),
+    ],
+)
+@patch("databricks.sql.session.ThriftDatabricksClient")
+def test_thrift_receives_host_and_port_unchanged(mock_client_class, server, port):
+    # Thrift is unchanged: the host and _port reach ThriftDatabricksClient verbatim, and
+    # ThriftDatabricksClient applies its own `port or 443` to the URL. The kernel-only
+    # port handling above does not apply here.
+    connection = databricks.sql.connect(
+        server_hostname=server,
+        http_path=_P,
+        access_token="tok",
+        enable_telemetry=False,
+        _port=port,
+    )
+    call_kwargs = mock_client_class.call_args.kwargs
+    assert call_kwargs["server_hostname"] == server
+    assert call_kwargs["port"] == port
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    "conn_kwargs, expected_host, expected_path, expected_port",
+    [
+        # _port reaches the kernel client as is; server_hostname is unchanged.
+        (
+            {"server_hostname": "h.io", "http_path": _P, "_port": 8443},
+            "h.io",
+            _P,
+            8443,
+        ),
+        ({"server_hostname": "h.io", "http_path": _P, "_port": 443}, "h.io", _P, 443),
+        # A digit string (env var or DSN) becomes an int; any other value passes as is.
+        (
+            {"server_hostname": "h.io", "http_path": _P, "_port": "8443"},
+            "h.io",
+            _P,
+            8443,
+        ),
+        (
+            {"server_hostname": "h.io", "http_path": _P, "_port": " 443 "},
+            "h.io",
+            _P,
+            443,
+        ),
+        (
+            {"server_hostname": "h.io", "http_path": _P, "_port": "abc"},
+            "h.io",
+            _P,
+            "abc",
+        ),
+        # Unset sends no port.
+        ({"server_hostname": "h.io", "http_path": _P}, "h.io", _P, None),
+        # _connection_uri supplies the host (with its port) and the path; no port.
+        (
+            {
+                "server_hostname": "h.io",
+                "http_path": _P,
+                "_connection_uri": f"https://d.io:9999{_P}",
+                "_port": 8443,
+            },
+            "https://d.io:9999",
+            _P,
+            None,
+        ),
+        (
+            {
+                "server_hostname": "",
+                "http_path": "",
+                "_connection_uri": f"https://d.io:9999{_P}",
+            },
+            "https://d.io:9999",
+            _P,
+            None,
+        ),
+    ],
+)
+def test_resolved_kernel_host_and_path_reach_kernel_client(
+    fake_kernel, conn_kwargs, expected_host, expected_path, expected_port
+):
+    client, _ = fake_kernel
+    databricks.sql.connect(
+        use_kernel=True,
+        access_token="dapi-xyz",
+        enable_telemetry=False,
+        **conn_kwargs,
+    ).close()
+    kwargs = client.call_args.kwargs
+    assert kwargs["server_hostname"] == expected_host
+    assert kwargs["http_path"] == expected_path
+    assert kwargs["port"] == expected_port
+
+
+@pytest.fixture
+def fake_kernel():
+    """Fake the kernel wheel and client so connect() runs without a warehouse."""
+    pytest.importorskip(
+        "pyarrow", reason="kernel client module imports pyarrow at load"
+    )
+    fake = types.ModuleType("databricks_sql_kernel")
+    fake.KernelError = type("KernelError", (Exception,), {})
+    fake.Session = MagicMock()
+    with patch.dict(sys.modules, {"databricks_sql_kernel": fake}), patch(
+        "databricks.sql.backend.kernel.client.KernelDatabricksClient"
+    ) as client, patch("databricks.sql.session.get_python_sql_connector_auth_provider"):
+        client.return_value.open_session.return_value = SessionId(
+            BackendType.SEA, "sess-id", None
+        )
+        yield client, fake
+
+
+@pytest.mark.parametrize(
+    "hp, uri, expected_org",
+    [
+        ("/sql/1.0/warehouses/abc?o=111", "https://d.io/sql/x?o=222", "222"),
+        ("/sql/1.0/warehouses/abc?o=111", "https://d.io/sql/x", None),
+        ("/sql/1.0/warehouses/abc", "https://d.io/sql/x?o=222", "222"),
+        ("/sql/1.0/warehouses/abc?o=111", None, "111"),
+    ],
+)
+def test_spog_org_id_follows_resolved_path(fake_kernel, hp, uri, expected_org):
+    client, _ = fake_kernel
+    extra = {"_connection_uri": uri} if uri else {}
+    databricks.sql.connect(
+        server_hostname="h.io",
+        http_path=hp,
+        access_token="dapi",
+        use_kernel=True,
+        enable_telemetry=False,
+        **extra,
+    ).close()
+    assert (
+        dict(client.call_args.kwargs["http_headers"]).get("x-databricks-org-id")
+        == expected_org
+    )
+
+
+def _require_real_kernel_wheel(port_kwarg):
+    """Skip unless the kernel wheel is installed and, when ``port_kwarg`` is set, its
+    ``Session`` takes ``port``. An older wheel raises NotSupportedError for a non-default
+    ``_port``, which a loopback test would otherwise report as a listener timeout."""
+    try:
+        ilm.version("databricks-sql-kernel")
+    except ilm.PackageNotFoundError:
+        pytest.skip("databricks-sql-kernel wheel not installed")
+    if not getattr(__import__("databricks_sql_kernel"), "__file__", None):
+        pytest.fail(
+            "databricks-sql-kernel is installed but sys.modules holds a stub "
+            "(no __file__); a unit-test fake is shadowing the real wheel."
+        )
+    if port_kwarg:
+        from databricks.sql.backend.kernel import client as kernel_client
+
+        if not kernel_client._kernel_session_accepts_kwarg("port"):
+            pytest.skip("installed databricks-sql-kernel wheel has no port kwarg")
+
+
+@pytest.mark.realkernel
+@pytest.mark.parametrize(
+    "build, port_kwarg",
+    [
+        (
+            lambda p: {"server_hostname": "127.0.0.1", "http_path": _P, "_port": p},
+            True,
+        ),
+        (
+            lambda p: {
+                "server_hostname": "",
+                "http_path": "",
+                "_connection_uri": f"https://127.0.0.1:{p}{_P}",
+            },
+            False,
+        ),
+    ],
+    ids=["port", "uri-only"],
+)
+def test_kernel_dials_over_tls(build, port_kwarg):
+    """Loopback dial on the real kernel wheel: a TCP listener on 127.0.0.1 must receive the
+    kernel's TLS handshake (first byte 0x16) at the requested port. Nothing completes the
+    handshake, so connect() is expected to fail; only the dial is asserted."""
+    _require_real_kernel_wheel(port_kwarg)
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(60)
+    port = listener.getsockname()[1]
+    received = {}
+
+    def accept_one():
+        try:
+            sock, _ = listener.accept()
+            sock.settimeout(10)
+            received["first_byte"] = sock.recv(1)
+            sock.close()
+        except OSError as exc:
+            received["error"] = repr(exc)
+        finally:
+            listener.close()
+
+    thread = threading.Thread(target=accept_one, daemon=True)
+    thread.start()
+    try:
+        databricks.sql.connect(
+            use_kernel=True,
+            access_token="dapi-xyz",
+            enable_telemetry=False,
+            _retry_stop_after_attempts_count=1,
+            **build(port),
+        ).close()
+    except NotSupportedError:
+        raise
+    except Exception:
+        pass  # expected: nothing behind the listener completes TLS
+    thread.join(timeout=70)
+    assert "error" not in received, received
+    assert received.get("first_byte") == b"\x16", received
+
+
+@pytest.mark.realkernel
+def test_kernel_embedded_port_wins_over_explicit_port():
+    """Loopback on the real kernel wheel: server_hostname 'h:P1' with an explicit _port P2
+    dials P1 (TLS first byte 0x16) and never P2."""
+    _require_real_kernel_wheel(port_kwarg=True)
+
+    def listen():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        sock.settimeout(15)
+        return sock
+
+    embedded, explicit = listen(), listen()
+    embedded_port = embedded.getsockname()[1]
+    explicit_port = explicit.getsockname()[1]
+    received = {}
+
+    def accept_one(name, sock):
+        try:
+            conn, _ = sock.accept()
+            conn.settimeout(10)
+            received[name] = conn.recv(1)
+            conn.close()
+        except OSError as exc:
+            received[name + "_error"] = repr(exc)
+        finally:
+            sock.close()
+
+    threads = [
+        threading.Thread(target=accept_one, args=("embedded", embedded), daemon=True),
+        threading.Thread(target=accept_one, args=("explicit", explicit), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        databricks.sql.connect(
+            server_hostname=f"127.0.0.1:{embedded_port}",
+            http_path=_P,
+            use_kernel=True,
+            access_token="dapi-xyz",
+            enable_telemetry=False,
+            _retry_stop_after_attempts_count=1,
+            _port=explicit_port,
+        ).close()
+    except NotSupportedError:
+        raise
+    except Exception:
+        pass  # expected: nothing behind the listener completes TLS
+    for thread in threads:
+        thread.join(timeout=70)
+    assert received.get("embedded") == b"\x16", received
+    assert "explicit" not in received, received
+    assert "explicit_error" in received, received
