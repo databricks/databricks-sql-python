@@ -1306,6 +1306,25 @@ def test_thrift_receives_host_and_port_unchanged(mock_client_class, server, port
             8443,
         ),
         ({"server_hostname": "h.io", "http_path": _P, "_port": 443}, "h.io", _P, 443),
+        # A digit string (env var or DSN) becomes an int; any other value passes as is.
+        (
+            {"server_hostname": "h.io", "http_path": _P, "_port": "8443"},
+            "h.io",
+            _P,
+            8443,
+        ),
+        (
+            {"server_hostname": "h.io", "http_path": _P, "_port": " 443 "},
+            "h.io",
+            _P,
+            443,
+        ),
+        (
+            {"server_hostname": "h.io", "http_path": _P, "_port": "abc"},
+            "h.io",
+            _P,
+            "abc",
+        ),
         # Unset sends no port.
         ({"server_hostname": "h.io", "http_path": _P}, "h.io", _P, None),
         # _connection_uri supplies the host (with its port) and the path; no port.

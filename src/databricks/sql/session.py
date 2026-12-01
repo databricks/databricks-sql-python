@@ -57,7 +57,12 @@ def _kernel_endpoint(
     """
     uri = kwargs.get("_connection_uri")
     if not uri:
-        return server_hostname, http_path, kwargs.get("_port")
+        port = kwargs.get("_port")
+        # A digit string (e.g. from an env var or DSN) becomes the int it names, as Thrift
+        # accepts it. This is type coercion only; any other value reaches the kernel as is.
+        if isinstance(port, str) and port.strip().isascii() and port.strip().isdigit():
+            port = int(port)
+        return server_hostname, http_path, port
     parts = urlsplit(uri)
     # Credentials in the URI would reach the transport, so they are refused here.
     if parts.scheme not in ("http", "https") or not parts.netloc or "@" in parts.netloc:
