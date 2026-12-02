@@ -2,6 +2,10 @@
 
 The Databricks SQL Connector for Python supports multi-statement transactions (MST). This allows you to group multiple SQL statements into atomic units that either succeed completely or fail completely.
 
+Enable transaction APIs by passing `ignore_transactions=False` to `sql.connect()`. The default is `True`: assignments to `connection.autocommit` and calls to `connection.commit()` are no-ops, and `connection.rollback()` raises `NotSupportedError`.
+
+The behavior and examples in the rest of this guide assume `ignore_transactions=False` on every connection, including `conn1` and `conn2`.
+
 ## Autocommit Behavior
 
 By default, every SQL statement executes in its own transaction and commits immediately (autocommit mode). This is the standard behavior for most database connectors.
@@ -11,7 +15,8 @@ from databricks import sql
 
 connection = sql.connect(
     server_hostname="your-workspace.cloud.databricks.com",
-    http_path="/sql/1.0/warehouses/abc123"
+    http_path="/sql/1.0/warehouses/abc123",
+    ignore_transactions=False,
 )
 
 # Default: autocommit is True
@@ -23,7 +28,7 @@ cursor.execute("INSERT INTO my_table VALUES (1, 'data')")
 # Already committed - data is visible to other connections
 ```
 
-To use explicit transactions, disable autocommit:
+To use explicit transactions on a connection opened with `ignore_transactions=False`, disable autocommit:
 
 ```python
 connection.autocommit = False
@@ -242,7 +247,8 @@ By default, the `autocommit` property returns a cached value for performance. If
 connection = sql.connect(
     server_hostname="your-workspace.cloud.databricks.com",
     http_path="/sql/1.0/warehouses/abc123",
-    fetch_autocommit_from_server=True
+    ignore_transactions=False,
+    fetch_autocommit_from_server=True,
 )
 
 # Each access queries the server
@@ -367,12 +373,12 @@ finally:
 
 To use transactions, you need:
 - A Databricks SQL warehouse that supports Multi-Statement Transactions (MST)
-- Tables created with the `delta.feature.catalogOwned-preview` table property:
+- Tables created with the `delta.feature.catalogManaged` table property:
 
 ```sql
 CREATE TABLE my_table (id INT, value STRING)
 USING DELTA
-TBLPROPERTIES ('delta.feature.catalogOwned-preview' = 'supported')
+TBLPROPERTIES ('delta.feature.catalogManaged' = 'supported')
 ```
 
 ## Related APIs
