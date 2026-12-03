@@ -128,6 +128,26 @@ to change without notice.
 | `_retry_max_redirects`               | `int`       |   ✅   |   ❌   | `None`        | Max HTTP redirects to follow (must be ≤ `_retry_stop_after_attempts_count`). Thrift-only.                                                       |
 | `_enable_v3_retries`                 | `bool`      |   ✅   |   ❌   | `True`        | Use the urllib3-based v3 retry policy; `False` selects the deprecated legacy policy. Thrift-only.                                               |
 
+### SOCKS proxies from environment variables
+
+The connector has no proxy URL parameter; both backends read proxies from the
+environment. The backends differ for SOCKS proxies:
+
+- **Kernel** (with a `databricks-sql-kernel` release that supports SOCKS) supports
+  only the `socks4://`, `socks4a://`, `socks5://` and `socks5h://` SOCKS schemes, in
+  `HTTPS_PROXY`, or in `ALL_PROXY` when `HTTPS_PROXY` is unset, for all kernel
+  traffic: queries, CloudFetch downloads and OAuth. `NO_PROXY` hosts connect
+  directly. `http://` and `https://` proxy URLs work as before. A value with an
+  unsupported scheme, such as bare `socks://`, is ignored: the kernel then uses
+  `ALL_PROXY` or connects directly. `socks5` and `socks4` resolve
+  the target host locally; `socks5h` and `socks4a` let the proxy resolve it. SOCKS5
+  credentials go in the URL userinfo (`socks5h://user:password@proxy:1080`;
+  percent-encode reserved characters). SOCKS4 has no password, and the user ID is
+  not sent. If a proxy with a supported scheme is unreachable or rejects the
+  credentials, the connection fails; it never falls back to a direct connection.
+- **Thrift** has no SOCKS support. A SOCKS `HTTPS_PROXY` fails with urllib3's
+  `ProxySchemeUnknown`, and `ALL_PROXY` is ignored, so Thrift connects directly.
+
 ## TLS / SSL
 
 > TLS options are assembled into a single `SSLOptions` object in `session.py`
@@ -224,6 +244,8 @@ are forwarded when supported by the installed kernel binding.
 2. Custom `oauth_scopes`.
 3. Kernel U2M encrypted token storage (`oauth_token_cache_enabled`).
 4. Telemetry flush interval (`telemetry_flush_interval_ms`).
+5. SOCKS proxies from `HTTPS_PROXY` / `ALL_PROXY` (see
+   [SOCKS proxies from environment variables](#socks-proxies-from-environment-variables)).
 
 ### Behavioral divergences to watch
 
