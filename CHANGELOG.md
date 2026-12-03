@@ -1,6 +1,7 @@
 # Release History
 
 # Unreleased
+- Ignore invalid `max_download_threads` values on Thrift connections, warning and falling back to the default of 10 instead of failing the first CloudFetch-sized query with `ValueError: max_workers must be greater than 0`.
 - Honor `_port` and `_connection_uri` on kernel connections (`use_kernel=True`), as Thrift does. Requires a databricks-sql-kernel release that includes databricks/databricks-sql-kernel#505.
 - Speed up `fetchone()`, `fetchmany()` and `fetchall()` by building each result `Row` with fewer Python calls. The rows are unchanged. Large results and many concurrent cursors in one process benefit most.
 

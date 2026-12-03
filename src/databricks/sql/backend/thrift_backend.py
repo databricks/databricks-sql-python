@@ -103,6 +103,29 @@ _retry_policy = {  # (type, default, min, max)
     "_retry_delay_default": (float, 5, 1, 60),
 }
 
+# Default number of threads for CloudFetch downloads on Thrift connections.
+_DEFAULT_MAX_DOWNLOAD_THREADS = 10
+
+
+def _coerce_max_download_threads(value) -> int:
+    """Validate the ``max_download_threads`` knob for Thrift connections.
+
+    A non-positive (or non-integer) value cannot back a
+    ``ThreadPoolExecutor`` — ``max_workers`` must be greater than 0 — so the
+    first CloudFetch-sized query would raise ``ValueError`` instead of
+    running. Warn and fall back to the default instead of failing the
+    session (cf. the kernel backend, which raises ``ValueError`` for the
+    same knob).
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        logger.warning(
+            "Invalid max_download_threads=%r; falling back to the default of %d.",
+            value,
+            _DEFAULT_MAX_DOWNLOAD_THREADS,
+        )
+        return _DEFAULT_MAX_DOWNLOAD_THREADS
+    return value
+
 
 class ThriftDatabricksClient(DatabricksClient):
     CLOSED_OP_STATE = CommandState.CLOSED
@@ -192,7 +215,9 @@ class ThriftDatabricksClient(DatabricksClient):
         )
 
         # Cloud fetch
-        self._max_download_threads = kwargs.get("max_download_threads", 10)
+        self._max_download_threads = _coerce_max_download_threads(
+            kwargs.get("max_download_threads", _DEFAULT_MAX_DOWNLOAD_THREADS)
+        )
 
         self._ssl_options = ssl_options
         self._auth_provider = auth_provider

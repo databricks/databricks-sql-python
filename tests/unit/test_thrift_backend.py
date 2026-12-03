@@ -19,7 +19,11 @@ from databricks.sql.types import SSLOptions
 from databricks.sql.thrift_api.TCLIService import ttypes
 from databricks.sql import *
 from databricks.sql.auth.authenticators import AuthProvider
-from databricks.sql.backend.thrift_backend import ThriftDatabricksClient
+from databricks.sql.backend.thrift_backend import (
+    ThriftDatabricksClient,
+    _coerce_max_download_threads,
+    _DEFAULT_MAX_DOWNLOAD_THREADS,
+)
 from databricks.sql.result_set import ResultSet, ThriftResultSet
 from databricks.sql.backend.types import CommandId, CommandState, SessionId, BackendType
 
@@ -3206,6 +3210,48 @@ class ThriftBackendTestSuite(unittest.TestCase):
                 for i, (expected_name, expected_type) in enumerate(expected_types):
                     self.assertEqual(description[i][0], expected_name)
                     self.assertEqual(description[i][1], expected_type)
+
+
+def _make_thrift_client(**kwargs):
+    """Build a ThriftDatabricksClient without touching the network."""
+    with patch("databricks.sql.auth.thrift_http_client.THttpClient"):
+        return ThriftDatabricksClient(
+            server_hostname="example.cloud.databricks.com",
+            port=443,
+            http_path="/sql/1.0/warehouses/abc",
+            http_headers={},
+            auth_provider=MagicMock(),
+            ssl_options=None,
+            http_client=MagicMock(),
+            **kwargs,
+        )
+
+
+@pytest.mark.parametrize("value", [0, -1, None, "4", 1.5, True])
+def test_coerce_max_download_threads_invalid_falls_back_to_default(value, caplog):
+    caplog.set_level(logging.WARNING)
+    assert _coerce_max_download_threads(value) == _DEFAULT_MAX_DOWNLOAD_THREADS
+    assert "max_download_threads" in caplog.text
+
+
+@pytest.mark.parametrize("value", [1, 4, 10, 100])
+def test_coerce_max_download_threads_valid_passthrough(value):
+    assert _coerce_max_download_threads(value) == value
+
+
+@pytest.mark.parametrize("value", [0, -3])
+def test_thrift_client_invalid_max_download_threads_falls_back_to_default(
+    value, caplog
+):
+    caplog.set_level(logging.WARNING)
+    client = _make_thrift_client(max_download_threads=value)
+    assert client.max_download_threads == _DEFAULT_MAX_DOWNLOAD_THREADS
+    assert "max_download_threads" in caplog.text
+
+
+def test_thrift_client_valid_max_download_threads_kept():
+    assert _make_thrift_client(max_download_threads=4).max_download_threads == 4
+    assert _make_thrift_client().max_download_threads == _DEFAULT_MAX_DOWNLOAD_THREADS
 
 
 if __name__ == "__main__":
