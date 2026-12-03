@@ -20,6 +20,7 @@ import sys
 import threading
 import types
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import PurePosixPath
 from typing import Optional
 from unittest.mock import call, MagicMock
 
@@ -1215,6 +1216,11 @@ def _execute_failing(staging_allowed_local_path, error, input_stream=None):
         (None, None, [], None),
         ("/data", io.BytesIO(b"\x00bytes"), ["/data"], b"\x00bytes"),
         (["/a", "/b"], io.StringIO("text"), ["/a", "/b"], b"text"),
+        (PurePosixPath("/data"), None, ["/data"], None),
+        ((PurePosixPath("/a"), "/b"), None, ["/a", "/b"], None),
+        # A value that is not a path or a list of paths allows none.
+        (42, None, [], None),
+        (["/a", 42], None, [], None),
     ],
 )
 def test_execute_sets_the_volume_options(
@@ -1231,6 +1237,12 @@ def test_execute_sets_the_volume_options(
     [
         (
             None,
+            {"error_code": "VOLUME_PATH_NOT_ALLOWED"},
+            ProgrammingError,
+            "^You must provide at least one staging_allowed_local_path",
+        ),
+        (
+            42,
             {"error_code": "VOLUME_PATH_NOT_ALLOWED"},
             ProgrammingError,
             "^You must provide at least one staging_allowed_local_path",
@@ -1702,6 +1714,25 @@ def test_get_execution_result_owning_handle_failure_can_retry_owning_handle():
 
     assert cid.guid not in c._async_result_stream_started
     c._kernel_session.attach_async_statement.assert_not_called()
+
+
+def test_get_execution_result_maps_volume_errors_like_execute():
+    """An async Volume PUT or GET reports local errors as a sync one does."""
+    c = _make_client()
+    c._kernel_session = MagicMock()
+    handle = MagicMock()
+    error = _FakeKernelError()
+    error.error_code = "VOLUME_PATH_NOT_ALLOWED"
+    handle.await_result.side_effect = error
+    cid = CommandId.from_sea_statement_id("async-volume")
+    c._async_handles[cid.guid] = handle
+    cursor = MagicMock()
+    cursor.connection.staging_allowed_local_path = "/data"
+
+    with pytest.raises(
+        ProgrammingError, match="^Local file operations are restricted to paths within"
+    ):
+        c.get_execution_result(cid, cursor=cursor)
 
 
 def test_get_execution_result_construction_failure_retains_marker_and_uses_reader():

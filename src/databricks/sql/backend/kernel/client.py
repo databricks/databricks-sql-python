@@ -85,12 +85,17 @@ logger = logging.getLogger(__name__)
 _KERNEL_MANAGED_HEADERS = frozenset({"authorization", "x-databricks-org-id"})
 
 
-def _staging_paths(paths: Union[None, str, List[str]]) -> List[str]:
-    """``staging_allowed_local_path`` as a list. With none, a REMOVE still
+def _staging_paths(paths: object) -> List[str]:
+    """``staging_allowed_local_path`` as a list. A value that is not a path or
+    a list of paths allows none, so a PUT or GET fails while a REMOVE still
     runs, as on Thrift."""
-    if paths is None:
-        return []
-    return [paths] if isinstance(paths, str) else list(paths)
+    if isinstance(paths, (str, os.PathLike)):
+        paths = [paths]
+    if isinstance(paths, (list, tuple)) and all(
+        isinstance(path, (str, os.PathLike)) for path in paths
+    ):
+        return [os.fspath(path) for path in paths]
+    return []
 
 
 def _read_stream(stream: Optional[BinaryIO]) -> Optional[bytes]:
@@ -101,12 +106,12 @@ def _read_stream(stream: Optional[BinaryIO]) -> Optional[bytes]:
 
 
 def _volume_error(
-    exc: BaseException, staging_allowed_local_path: Union[None, str, List[str]]
+    exc: BaseException, staging_allowed_local_path: object
 ) -> Optional[Exception]:
     """The exception the Thrift backend raises for the local side of a failed
     Volume transfer, or None."""
     if getattr(exc, "error_code", None) == "VOLUME_PATH_NOT_ALLOWED":
-        if staging_allowed_local_path:
+        if _staging_paths(staging_allowed_local_path):
             return ProgrammingError(
                 "Local file operations are restricted to paths within the configured staging_allowed_local_path"
             )
