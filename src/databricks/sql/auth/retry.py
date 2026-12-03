@@ -65,8 +65,9 @@ class DatabricksRetryPolicy(Retry):
         Float of seconds for the maximum delay between retries.
 
     :param stop_after_attempts_count:
-        Integer maximum number of attempts that will be retried. This is an alias for urllib3's
-        `total`.
+        Integer maximum number of attempts in total (the initial request plus
+        retries). urllib3's `total` counts only retries after the first
+        request, so it is set to one less than this value.
 
     :param stop_after_attempts_duration:
         Float of maximum number of seconds within which a request may be retried starting from
@@ -114,14 +115,18 @@ class DatabricksRetryPolicy(Retry):
         _history: Optional[Tuple[RequestHistory, ...]] = urllib3_kwargs.get("history")
 
         if not _history:
-            # no attempts were made so we can retry the current command as many times as specified
-            # by the user
-            _attempts_remaining = self.stop_after_attempts_count
+            # No attempts have been made yet. urllib3's `total` counts retries
+            # *after* the first request, while `stop_after_attempts_count` is
+            # the total number of attempts (first request + retries), so the
+            # initial `total` is one less than the configured count. With a
+            # count of 1, `total` is 0 and urllib3 raises MaxRetryError after
+            # the single attempt instead of retrying once more.
+            _attempts_remaining = max(0, self.stop_after_attempts_count - 1)
         else:
             # at least one of our attempts has been consumed, and urllib3 will have set a total
-            # `total` is a counter that begins equal to self.stop_after_attempts_count and is
-            # decremented after each unsuccessful request. When `total` is zero, urllib3 raises a
-            # MaxRetryError
+            # `total` is a counter that begins equal to self.stop_after_attempts_count - 1 and is
+            # decremented after each unsuccessful request. When `total` goes below zero, urllib3
+            # raises a MaxRetryError
             _total: int = urllib3_kwargs.pop("total")
             _attempts_remaining = _total
 
@@ -313,7 +318,12 @@ class DatabricksRetryPolicy(Retry):
         :return:
         """
 
-        current_attempt = self.stop_after_attempts_count - int(self.total or 0)
+        # Index the backoff by the retries already performed (the length of
+        # the retry history), not by the remaining `total`: `total` counts
+        # retries after the first request, so deriving the attempt from it
+        # would shift the backoff curve by one step now that the initial
+        # `total` is one less than the configured attempt count.
+        current_attempt = len(self.history or ())
         proposed_backoff = (2**current_attempt) * self.delay_min
 
         library_version = version("urllib3")
