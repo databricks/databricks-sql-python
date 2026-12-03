@@ -9,16 +9,13 @@ Covers the maxRows (fetch size) parity criteria for ``use_kernel=True``:
   to the kernel statement: the kernel/SEA transport controls chunk size;
 - ``row_limit`` is threaded to the kernel statement's ``set_row_limit``.
 
-No network and no Rust extension dependency: a fake kernel module is
-installed before import (same approach as ``test_kernel_client.py``) and
-the result-set tests drive ``KernelResultSet`` with a fake handle.
+No network and no Rust extension dependency: ``test_kernel_client.py``'s
+fake kernel module is installed before import, and the result-set tests
+drive ``KernelResultSet`` with a fake handle.
 """
 
 from __future__ import annotations
 
-import sys
-import types
-from typing import Optional
 from unittest.mock import MagicMock
 
 import pytest
@@ -28,37 +25,23 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 
 
-# Install the same session-global fake ``databricks_sql_kernel`` stub
-# used by test_kernel_client.py (client.py imports the extension at
-# module import time). ``setdefault`` keeps it idempotent when both
-# files run in one pytest session.
-_fake_kernel_module = types.ModuleType("databricks_sql_kernel")
-
-
-class _FakeKernelError(Exception):
-    def __init__(self, code: str = "Unknown", message: str = "boom") -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.sql_state = None
-        self.error_code = None
-        self.vendor_code = None
-        self.http_status = None
-        self.retryable = False
-        self.query_id = None
-        self.diagnostic_info: Optional[str] = None
-        self.display_message: Optional[str] = None
-        self.error_details_json: Optional[str] = None
-
-
-_fake_kernel_module.KernelError = _FakeKernelError  # type: ignore[attr-defined]
-_fake_kernel_module.Session = MagicMock()  # type: ignore[attr-defined]
-sys.modules.setdefault("databricks_sql_kernel", _fake_kernel_module)
+# Reuse test_kernel_client.py's session-global fake
+# ``databricks_sql_kernel`` stub (client.py imports the extension at
+# module import time). Importing that module installs its stub, so both
+# files share one ``KernelError`` class in any collection order.
+import tests.unit.test_kernel_client as _shared_kernel_stub  # noqa: E402
 
 from databricks.sql.auth.authenticators import AccessTokenAuthProvider
 from databricks.sql.backend.kernel import client as kernel_client
 from databricks.sql.backend.kernel.result_set import KernelResultSet
 from databricks.sql.backend.types import CommandId
+
+
+def test_shares_kernel_stub_with_client_tests():
+    """client.py must bind the same fake ``KernelError`` that
+    test_kernel_client.py raises, whichever file pytest imports first."""
+    assert kernel_client._kernel.KernelError is _shared_kernel_stub._FakeKernelError
+
 
 # ---------------------------------------------------------------------------
 # Helpers
