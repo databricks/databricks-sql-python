@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-11-18 -->
+<!-- distilled-through: 2026-12-03 -->
 
 ## Backend contracts and configuration
 - L-0001 (1×, log:2026-08-13): When changing cursor.description type_code strings, update every downstream conversion branch that matches them.
@@ -16,7 +16,7 @@
 - L-0011 (6×, #932 #925 #940): Gate optional Session kwargs through _kernel_session_accepts_kwarg and fail closed on introspection failure. Default-off options must preserve older wheels; explicit requirements need a released dependency floor and accurate support docs.
 - L-0012 (2×, #930): Verify flags against materialized values and cursor.description on each backend. Shared client-side conversion toggles differ from options handled only by a backend.
 - L-0013 (2×, #925 #933 #940): Test PyO3 kwarg filtering with fixed-signature fakes or real wheels; permissive MagicMock kwargs hide incompatible argument forwarding.
-- L-0014 (1×, #925): Paths mirroring a routing decision must reuse its predicate exactly; truthiness and identity checks can disagree for non-bool inputs.
+- L-0014 (2×, #1071 #925): Guards or paths mirroring a downstream routing decision must reuse its exact predicate and precedence so they never pre-empt the real error; test each precedence branch on guarded and skipped sides.
 - L-0015 (1×, #948): Preserve Thrift's implicit OAuth default on kernel routing only when no explicit credential shape already determines the auth flow.
 - L-0016 (1×, #948): After retries or fallback mutate kwargs, attribute failures and cleanup to the backend object that actually failed.
 - L-0017 (1×, #948): Scope recovery-marker error translation to the RPC the recovery layer handles; unrelated calls must retain meaningful errors.
@@ -26,6 +26,10 @@
 - L-0021 (1×, #985): SQL LIKE escape handling depends on preceding backslash-run parity; a one-character negative lookbehind cannot establish JDBC equivalence.
 - L-0022 (2×, #1066 #1026): Validate integer options at the Python boundary: reject bool explicitly plus non-int and out-of-range values, test True alongside 0, negative, None, str and float, and clamp large values before native conversion.
 - L-0048 (1×, #1066): Inject connector-derived session_conf defaults only when the user has not set the key under any letter case; copy rather than mutate the mapping, and test both override casings plus non-mutation.
+- L-0059 (1×, #1071): Never echo user-supplied URIs in errors: show scheme+host[:port] (scheme only if it has @/%40), wrap urlsplit/.port and raise outside except or from None; test the secret is absent from message, __cause__, __context__.
+- L-0060 (1×, #1071): Run validation for a new optional override only after the override-unset early return, so non-users behave as on main; add pass-through tests for odd inputs on the unset path.
+- L-0061 (1×, #1071): When an option can redirect the target host, check per backend which host receives raw credentials in every flow (PAT, OAuth, federation token exchange) before calling a credential safe cross-origin.
+- L-0062 (1×, #1082): Document env-var settings (e.g. proxies) from the env parsing path, which may ignore and fall back where explicit config rejects; name exact affected values and claim fail-closed only where true.
 
 ## Results and lifecycle
 - L-0023 (2×, #1019): Verify server metadata and forwarded configuration behavior with live tests and an opposite-setting positive control; fabricated metadata or forwarding-only unit tests cannot establish server behavior.
@@ -57,3 +61,4 @@
 - L-0045 (1×, #1004): Recheck capability claims after tool upgrades; replacing version numbers inside old support statements does not validate them.
 - L-0046 (1×, #1013): Confirm targeted regression tests fail when their guarded check is removed; inject inputs where earlier sanitization cannot neutralize the case.
 - L-0047 (1×, #1045): Secret-bearing CI steps must run Python isolated or from a neutral directory, preventing checkout modules from shadowing trusted imports.
+- L-0063 (1×, #1071): When a session resolves or rewrites connection args, assert final values on the mocked backend constructor's call_args.kwargs via databricks.sql.connect, not only in the resolver helper.
