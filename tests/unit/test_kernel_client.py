@@ -650,14 +650,22 @@ def test_open_session_credentials_provider_on_an_old_kernel_raises_not_supported
     monkeypatch,
 ):
     def fake_session_without_header_provider(
-        host, http_path, *, auth_type=None, access_token=None
+        host,
+        http_path,
+        *,
+        auth_type=None,
+        access_token=None,
+        enable_geospatial_support=False,
     ):
         raise AssertionError("must not construct a session")
 
     monkeypatch.setattr(
         kernel_client._kernel, "Session", fake_session_without_header_provider
     )
-    with pytest.raises(NotSupportedError, match="newer databricks-sql-kernel"):
+    with pytest.raises(
+        NotSupportedError,
+        match="credentials_provider requires a newer databricks-sql-kernel",
+    ):
         _provider_client(_CountingProvider()).open_session(
             session_configuration=None, catalog=None, schema=None
         )
