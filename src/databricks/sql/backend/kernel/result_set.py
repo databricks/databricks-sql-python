@@ -100,6 +100,11 @@ class KernelResultSet(ResultSet):
         # stays O(1) instead of walking the deque.
         self._buffered_count: int = 0
         self._exhausted: bool = False
+        if kernel_handle.is_volume_operation:
+            # The transfer ran inside execute. Like the Thrift backend, which
+            # reads the instruction row to run it, return no rows.
+            self._exhausted = True
+            self.has_more_rows = False
 
     # ----- internal helpers -----
 

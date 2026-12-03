@@ -7,7 +7,7 @@ import re
 import time
 import threading
 import weakref
-from typing import Dict, List, Optional, Union, Any, TYPE_CHECKING
+from typing import BinaryIO, Dict, List, Optional, Union, Any, TYPE_CHECKING
 from uuid import UUID
 
 from databricks.sql.common.unified_http_client import UnifiedHttpClient
@@ -1107,6 +1107,7 @@ class ThriftDatabricksClient(DatabricksClient):
         enforce_embedded_schema_correctness=False,
         row_limit: Optional[int] = None,
         query_tags: Optional[Dict[str, Optional[str]]] = None,
+        input_stream: Optional[BinaryIO] = None,
     ) -> Union["ResultSet", None]:
         thrift_handle = session_id.to_thrift_handle()
         if not thrift_handle:

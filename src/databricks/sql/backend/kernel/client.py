@@ -16,18 +16,18 @@ Phase 1 gaps documented in the integration design:
 
 - ``query_tags`` on execute is not supported (kernel exposes
   ``statement_conf`` but PyO3 doesn't surface it).
-- Volume PUT/GET (staging operations): kernel has no Volume API
-  yet. Users on Thrift-only paths.
 """
 
 from __future__ import annotations
 
 import inspect
 import logging
+import os
 import threading
 import uuid
 from typing import (
     Any,
+    BinaryIO,
     Dict,
     FrozenSet,
     List,
@@ -84,40 +84,44 @@ logger = logging.getLogger(__name__)
 # per-request skip-and-warn.
 _KERNEL_MANAGED_HEADERS = frozenset({"authorization", "x-databricks-org-id"})
 
-# Leading verbs of SQL volume/staging statements. Detected by the
-# leading token (case-insensitive) so the kernel backend can fail loud
-# on staging ops it can't service — see ``execute_command``.
-_STAGING_VERBS = ("PUT", "GET", "REMOVE")
+
+def _staging_paths(paths: Union[None, str, List[str]]) -> List[str]:
+    """``staging_allowed_local_path`` as a list. With none, a REMOVE still
+    runs, as on Thrift."""
+    if paths is None:
+        return []
+    return [paths] if isinstance(paths, str) else list(paths)
 
 
-def _strip_leading_sql_comments(sql: str) -> str:
-    """Strip leading whitespace and SQL comments (``-- …`` line and
-    ``/* … */`` block, possibly several) from ``sql``, returning the
-    remainder.
+def _read_stream(stream: Optional[BinaryIO]) -> Optional[bytes]:
+    if stream is None:
+        return None
+    data = stream.read()
+    return data.encode("utf-8") if isinstance(data, str) else data
 
-    Needed so staging detection sees the real leading verb: a
-    comment-prefixed staging op (``-- upload\\nPUT …`` or
-    ``/* c */ PUT …``, common in ETL scripts) must still be classified
-    as staging, or it would slip past the guard into the silent-no-op
-    bug. Block comments do not nest in Databricks SQL, so a simple
-    scan-to-``*/`` is correct.
-    """
-    i = 0
-    n = len(sql)
-    while i < n:
-        if sql[i].isspace():
-            i += 1
-        elif sql.startswith("--", i):
-            # Line comment: skip to end of line (or string).
-            nl = sql.find("\n", i)
-            i = n if nl == -1 else nl + 1
-        elif sql.startswith("/*", i):
-            # Block comment: skip to closing */ (or end if unterminated).
-            close = sql.find("*/", i + 2)
-            i = n if close == -1 else close + 2
-        else:
-            break
-    return sql[i:]
+
+def _volume_error(
+    exc: BaseException, staging_allowed_local_path: Union[None, str, List[str]]
+) -> Optional[Exception]:
+    """The exception the Thrift backend raises for the local side of a failed
+    Volume transfer, or None."""
+    if getattr(exc, "error_code", None) == "VOLUME_PATH_NOT_ALLOWED":
+        if staging_allowed_local_path:
+            return ProgrammingError(
+                "Local file operations are restricted to paths within the configured staging_allowed_local_path"
+            )
+        return ProgrammingError(
+            "You must provide at least one staging_allowed_local_path when initialising a connection to perform ingestion commands"
+        )
+    os_code = getattr(exc, "local_os_error", None)
+    if os_code is None:
+        return None
+    local_path = getattr(exc, "local_path", None)
+    if os.name == "nt":
+        # On Windows the kernel reports a Windows error code, which OSError
+        # maps to errno itself.
+        return OSError(0, "Local file operation failed", local_path, os_code)
+    return OSError(os_code, os.strerror(os_code), local_path)
 
 
 def _is_not_found(exc: BaseException) -> bool:
@@ -153,21 +157,6 @@ def _catalog_or_none(value: Optional[str]) -> Optional[str]:
     if value is None or value in ("%", "*"):
         return None
     return value
-
-
-def _is_staging_statement(operation: str) -> bool:
-    """True iff ``operation`` is a volume/staging statement (PUT / GET /
-    REMOVE).
-
-    Strips leading whitespace + SQL comments first (so a comment-
-    prefixed staging op is still caught), then matches the leading token
-    only — so a normal query that merely *contains* the word (e.g.
-    ``SELECT 'GET' AS x``) isn't misflagged.
-    """
-    stripped = _strip_leading_sql_comments(operation)
-    # First whitespace-delimited token, uppercased.
-    verb = stripped.split(None, 1)[0].upper() if stripped.strip() else ""
-    return verb in _STAGING_VERBS
 
 
 class _KernelSessionParameterSupport(NamedTuple):
@@ -650,6 +639,7 @@ class KernelDatabricksClient(DatabricksClient):
         enforce_embedded_schema_correctness: bool,
         row_limit: Optional[int] = None,
         query_tags: Optional[Dict[str, Optional[str]]] = None,
+        input_stream: Optional[BinaryIO] = None,
     ) -> Union["ResultSet", None]:
         if self._kernel_session is None:
             raise InterfaceError("Cannot execute_command without an open session.")
@@ -662,24 +652,6 @@ class KernelDatabricksClient(DatabricksClient):
         # ``_async_statements`` and closed by ``close_command``); the sync
         # path drops it in finally. ``close_stmt`` is the post-success
         # decision flag — it stays True on sync, flips to False on async.
-        # Volume/staging (PUT/GET/REMOVE) is not supported on the kernel
-        # path: the kernel returns the staging control row as a normal
-        # result set (``KernelResultSet.is_staging_operation`` is always
-        # False), so the connector's ``_handle_staging_operation`` never
-        # fires and NO file is transferred. Rather than silently no-op
-        # (the Thrift path performs the presigned-URL upload/download),
-        # fail loud at the call site so ETL scripts don't ingest
-        # stale/missing data. Detected by the leading SQL verb — the
-        # only signal available pre-execute, since the kernel exposes no
-        # staging marker today.
-        if _is_staging_statement(operation):
-            raise NotSupportedError(
-                "Volume / staging operations (PUT / GET / REMOVE) are not "
-                "supported on the kernel backend (use_kernel=True); the file "
-                "transfer would silently not happen. Use the Thrift backend "
-                "for staging operations."
-            )
-
         close_stmt = True
         try:
             try:
@@ -695,6 +667,12 @@ class KernelDatabricksClient(DatabricksClient):
                     stmt.set_query_tags(query_tags)
                 if parameters:
                     bind_tspark_params(stmt, parameters)
+                # The kernel then runs the file transfer of a Volume PUT, GET or
+                # REMOVE inside execute.
+                stmt.set_volume_options(
+                    _staging_paths(cursor.connection.staging_allowed_local_path),
+                    input_bytes=_read_stream(input_stream),
+                )
                 if async_op:
                     async_exec = stmt.submit()
                     command_id = CommandId.from_sea_statement_id(
@@ -757,7 +735,10 @@ class KernelDatabricksClient(DatabricksClient):
                         )
                 except Exception:
                     pass
-                raise _wrap_kernel_exception("execute_command", exc) from exc
+                raise (
+                    _volume_error(exc, cursor.connection.staging_allowed_local_path)
+                    or _wrap_kernel_exception("execute_command", exc)
+                ) from exc
         finally:
             with self._sync_cancellers_lock:
                 self._sync_cancellers.pop(id(cursor), None)
@@ -1039,7 +1020,10 @@ class KernelDatabricksClient(DatabricksClient):
             if uses_owning_handle:
                 with self._async_handles_lock:
                     self._async_result_stream_started.discard(command_id.guid)
-            raise _wrap_kernel_exception("get_execution_result", exc) from exc
+            raise (
+                _volume_error(exc, cursor.connection.staging_allowed_local_path)
+                or _wrap_kernel_exception("get_execution_result", exc)
+            ) from exc
         # ``KernelResultSet.__init__`` calls ``arrow_schema()`` which
         # can raise — map that to PEP 249 too.
         #

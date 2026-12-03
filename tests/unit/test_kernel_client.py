@@ -13,6 +13,9 @@ client touches (``Session``, ``KernelError``, ``Statement``,
 
 from __future__ import annotations
 
+import errno
+import io
+import re
 import sys
 import threading
 import types
@@ -1176,32 +1179,21 @@ def test_execute_command_forwards_lz4_compression_before_dispatch(async_op):
 
 
 # ---------------------------------------------------------------------------
-# Staging / volume operations — fail loud (not silently no-op)
+# Volume operations
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "operation",
-    [
-        "PUT '/local/f.csv' INTO '/Volumes/c/s/v/f.csv'",
-        "  put '/local/f' into '/Volumes/...'",  # leading ws + lowercase
-        "GET '/Volumes/c/s/v/f' TO '/local/f'",
-        "REMOVE '/Volumes/c/s/v/f'",
-    ],
-)
-def test_staging_operation_raises_not_supported(operation):
-    """Volume/staging PUT/GET/REMOVE must FAIL LOUD on the kernel path
-    (the kernel can't perform the presigned-URL transfer; silently
-    no-opping would make ETL ingest stale/missing data)."""
+def _execute_failing(staging_allowed_local_path, error, input_stream=None):
+    """Run ``execute_command`` whose kernel execute raises ``error``."""
     c = _make_client()
     c._kernel_session = MagicMock()
+    stmt = c._kernel_session.statement.return_value
+    stmt.execute.side_effect = error
     cursor = MagicMock()
-    cursor.arraysize = 100
-    cursor.buffer_size_bytes = 1024
-
-    with pytest.raises(NotSupportedError, match="staging"):
+    cursor.connection.staging_allowed_local_path = staging_allowed_local_path
+    with pytest.raises(Exception) as raised:
         c.execute_command(
-            operation=operation,
+            operation="PUT 'f' INTO '/Volumes/c/s/v/f'",
             session_id=MagicMock(),
             max_rows=1,
             max_bytes=1,
@@ -1211,34 +1203,73 @@ def test_staging_operation_raises_not_supported(operation):
             parameters=[],
             async_op=False,
             enforce_embedded_schema_correctness=False,
+            input_stream=input_stream,
         )
+    return stmt, raised.value
 
 
 @pytest.mark.parametrize(
-    "operation, is_staging",
+    "staging_allowed_local_path, input_stream, paths, input_bytes",
     [
-        ("PUT '/f' INTO '/v'", True),
-        ("get '/v' to '/f'", True),
-        ("REMOVE '/v'", True),
-        # Comment-prefixed staging ops MUST still be caught — otherwise
-        # they slip into the silent-no-op bug this guard exists to close
-        # (regression: review #1 on PR #825). ETL scripts commonly
-        # prefix statements with comments.
-        ("-- upload the file\nPUT '/f' INTO '/v'", True),
-        ("/* staging */ PUT '/f' INTO '/v'", True),
-        ("/* c1 */\n  -- c2\n  get '/v' to '/f'", True),  # mixed, multiple
-        ("   \n\t PUT '/f' INTO '/v'", True),  # leading whitespace only
-        ("SELECT 'GET' AS x", False),  # word appears but not leading verb
-        ("SELECT * FROM puts", False),
-        ("-- PUT in a comment\nSELECT 1", False),  # verb only in comment
-        ("/* PUT */ SELECT 1", False),
-        ("INSERT INTO t VALUES (1)", False),
-        ("", False),
-        ("-- just a comment", False),  # comment only, no statement
+        # With no staging path, a REMOVE still runs, as on Thrift.
+        (None, None, [], None),
+        ("/data", io.BytesIO(b"\x00bytes"), ["/data"], b"\x00bytes"),
+        (["/a", "/b"], io.StringIO("text"), ["/a", "/b"], b"text"),
     ],
 )
-def test_is_staging_statement(operation, is_staging):
-    assert kernel_client._is_staging_statement(operation) is is_staging
+def test_execute_sets_the_volume_options(
+    staging_allowed_local_path, input_stream, paths, input_bytes
+):
+    stmt, _ = _execute_failing(
+        staging_allowed_local_path, RuntimeError("stop"), input_stream
+    )
+    stmt.set_volume_options.assert_called_once_with(paths, input_bytes=input_bytes)
+
+
+@pytest.mark.parametrize(
+    "staging_allowed_local_path, attributes, raised_type, message",
+    [
+        (
+            None,
+            {"error_code": "VOLUME_PATH_NOT_ALLOWED"},
+            ProgrammingError,
+            "^You must provide at least one staging_allowed_local_path",
+        ),
+        (
+            "/data",
+            {"error_code": "VOLUME_PATH_NOT_ALLOWED"},
+            ProgrammingError,
+            "^Local file operations are restricted to paths within",
+        ),
+        (
+            "/data",
+            {"local_os_error": errno.ENOENT, "local_path": "/data/missing"},
+            FileNotFoundError,
+            "/data/missing",
+        ),
+        (
+            "/data",
+            {
+                "error_code": "VOLUME_STORAGE_HTTP_ERROR",
+                "http_status": 404,
+                "message": "Volume storage request failed: HTTP 404",
+            },
+            OperationalError,
+            "^Staging operation over HTTP was unsuccessful: 404-Volume storage request failed: HTTP 404$",
+        ),
+    ],
+)
+def test_volume_errors_match_the_thrift_backend(
+    staging_allowed_local_path, attributes, raised_type, message
+):
+    error = kernel_client._kernel.KernelError("boom")
+    error.message = "boom"
+    error.local_os_error = None
+    for name, value in attributes.items():
+        setattr(error, name, value)
+    _, raised = _execute_failing(staging_allowed_local_path, error)
+    assert isinstance(raised, raised_type)
+    assert re.search(message, str(raised))
 
 
 # ---------------------------------------------------------------------------
@@ -2063,7 +2094,7 @@ def _make_tables_stream() -> MagicMock:
         schema=schema,
     )
     batches = table.to_batches()
-    stream = MagicMock()
+    stream = MagicMock(is_volume_operation=False)
     stream.arrow_schema.return_value = schema
     # First call returns the batch; second returns None (exhausted).
     stream.fetch_next_batch.side_effect = batches + [None]

@@ -378,7 +378,8 @@ class Connection:
         #  On Thrift, the timeout in seconds for socket send, recv and connect
         #  operations. On the kernel path, a positive value is the total HTTP
         #  request deadline. Kernel values of None or 0 select its 120-second
-        #  default; 0 is neither unlimited nor an immediate timeout.
+        #  default; 0 is neither unlimited nor an immediate timeout. For a
+        #  Volume file transfer the kernel uses it as an idle limit instead.
         # _disable_pandas
         #  In case the deserialisation through pandas causes any issues, it can be disabled with
         #  this flag.
@@ -1615,6 +1616,7 @@ class Cursor:
             enforce_embedded_schema_correctness=enforce_embedded_schema_correctness,
             row_limit=self.row_limit,
             query_tags=query_tags,
+            input_stream=input_stream,
         )
 
         # Surface the affected-row count for DML (INSERT/UPDATE/DELETE/MERGE) as
