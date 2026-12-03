@@ -49,7 +49,10 @@ class TestRetry:
 
     @patch("time.sleep")
     def test_sleep__no_retry_after_header__multiple_retries(self, t_mock, retry_policy):
-        num_attempts = retry_policy.stop_after_attempts_count
+        # With stop_after_attempts_count=3 the policy allows 3 attempts in
+        # total, i.e. 2 (sleep, increment) pairs complete before the 3rd
+        # increment exhausts it — see test_stop_after_attempts_count below.
+        num_attempts = retry_policy.stop_after_attempts_count - 1
 
         retry_policy._retry_start_time = time.time()
         retry_policy.command_type = CommandType.OTHER
@@ -77,8 +80,10 @@ class TestRetry:
 
     @patch("time.sleep")
     def test_excessive_retry_attempts_error(self, t_mock, retry_policy):
-        # Attempting more than stop_after_attempt_count
-        num_attempts = retry_policy.stop_after_attempts_count + 1
+        # Attempting stop_after_attempts_count times exhausts the policy:
+        # that many attempts in total are allowed, and the next increment
+        # raises MaxRetryError.
+        num_attempts = retry_policy.stop_after_attempts_count
 
         retry_policy._retry_start_time = time.time()
         retry_policy.command_type = CommandType.OTHER
@@ -88,6 +93,35 @@ class TestRetry:
                 retry_policy.sleep(HTTPResponse(status=503))
                 # Internally urllib3 calls the increment function generating a new instance for every retry
                 retry_policy = retry_policy.increment()
+
+    @pytest.mark.parametrize("count", [1, 2, 3, 5, 30])
+    def test_stop_after_attempts_count_is_total_attempts(self, count):
+        # Regression test for #890 (ERRORRECOV-013): the knob counts total
+        # attempts (first request + retries), not retries after the first
+        # request. urllib3's `total` is one less than the configured count.
+        policy = self._make_retry_policy(stop_after_attempts_count=count)
+        policy._command_type = None
+        policy._retry_start_time = None
+        assert policy.total == count - 1
+
+        attempts = 1  # the initial request
+        while True:
+            try:
+                policy = policy.increment()
+            except MaxRetryError:
+                break
+            attempts += 1
+        assert attempts == count
+
+    def test_stop_after_attempts_count_one_disables_retries(self):
+        # With a count of 1, the first failure must raise MaxRetryError
+        # immediately — no second wire attempt is made.
+        policy = self._make_retry_policy(stop_after_attempts_count=1)
+        policy._command_type = None
+        policy._retry_start_time = None
+        assert policy.total == 0
+        with pytest.raises(MaxRetryError):
+            policy.increment()
 
     def test_respect_server_retry_after__retries_with_retry_after(self):
         """429 + Retry-After header → should retry"""
