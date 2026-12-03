@@ -178,6 +178,18 @@ environment. The backends differ for SOCKS proxies:
 | `_use_arrow_native_decimals`          | `bool` |   ✅   |   ❌   | `True`        | Thrift wire encoding for `DECIMAL`: `True` → native Arrow `decimal128`, `False` → Arrow string. **No value-level effect**, though: the connector unconditionally re-casts the column back to `decimal128` (`convert_decimals_in_arrow_table`, `thrift_backend.py`), so both `fetchall()` and `fetchall_arrow()` yield `Decimal` / `decimal128(p,s)` either way (verified live). Not forwarded to the kernel, which always returns native Arrow decimals. |
 | `_use_arrow_native_timestamps`        | `bool` |   ✅   |   ❌   | `True`        | Thrift wire encoding for `TIMESTAMP`: `True` → native Arrow timestamp (→ Python `datetime`), `False` → Arrow string (→ Python **`str`**). **Unlike decimals there is no re-cast**, so `False` genuinely surfaces strings — and `cursor.description` still reports the type code as `'timestamp'`, a mismatch to watch for (verified live). Note the connector always also sends the `spark.thriftserver.arrowBasedRowSet.timestampAsString=false` conf, but the `timestampAsArrow=False` flag wins. Not forwarded to the kernel, which always returns native Arrow timestamps. |
 
+## Cursor fetch options
+
+These knobs are set per cursor via `connection.cursor(...)`, not at
+`connect(...)` time. `arraysize` and `buffer_size_bytes` are fetch-batch
+(performance) knobs; `row_limit` caps the result itself.
+
+| Option              | Type            | Thrift | Kernel | Default Value | Note |
+| ------------------- | --------------- | :----: | :----: | ------------- | ---- |
+| `arraysize`         | `int`           |   ✅   |   ⚠️   | `100000`      | Thrift sends it as `maxRows` on direct results and `FetchResults`, which affects how many server round trips a result takes. `fetchmany(size)` requires an explicit size on both backends. Kernel does not forward `arraysize`: the kernel picks its own batch sizes, and `fetchmany(n)` slices them client-side, so `fetchmany(n)` still returns exactly `n` rows per call except the last. |
+| `buffer_size_bytes` | `int`           |   ✅   |   ❌   | `104857600`   | Thrift sends it as `maxBytes` on direct results and `FetchResults`. Accepted and ignored on Kernel. |
+| `row_limit`         | `Optional[int]` |   ✅   |   ✅   | `None`        | Maximum number of rows in the result; `None` means no limit. Thrift sends it as `resultRowLimit`; Kernel passes it to the kernel statement (`set_row_limit`). |
+
 ## Session defaults & transactions
 
 | Option                        | Type                              | Thrift | Kernel | Default Value | Note                                                                                                                       |
@@ -235,6 +247,9 @@ are forwarded when supported by the installed kernel binding.
 8. `force_enable_telemetry`.
 9. `_pool_connections` and `_proxy_auth_method` do not configure the
     kernel-owned network stack.
+10. Cursor fetch tuning: `buffer_size_bytes` is ignored on Kernel, and
+    `arraysize` does not change server round trips there (`fetchmany(n)`
+    sizes are unchanged) — see [Cursor fetch options](#cursor-fetch-options).
 
 ### Supported on Kernel, missing / ignored on Thrift
 
