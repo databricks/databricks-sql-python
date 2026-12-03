@@ -971,29 +971,46 @@ class TestKernelCredentialsProvider:
             header_provider()
 
     def test_header_provider_calls_are_serialized(self):
+        # Event-driven (per review): nothing here depends on thread
+        # scheduling. The first call blocks inside add_headers until
+        # released, so the second call provably cannot enter add_headers
+        # while the first is still in it — the test fails deterministically
+        # if the serialization lock is removed.
         import threading
-        import time
 
-        state = {"active": 0, "max": 0}
+        first_entered = threading.Event()
+        release = threading.Event()
+        second_entered = threading.Event()
+        calls = []
 
-        class _SlowProvider(AuthProvider):
+        class _BlockingProvider(AuthProvider):
             def add_headers(self, request_headers):
-                state["active"] += 1
-                state["max"] = max(state["max"], state["active"])
-                time.sleep(0.01)
-                state["active"] -= 1
+                if not calls:
+                    calls.append(1)
+                    first_entered.set()
+                    release.wait(5)
+                else:
+                    second_entered.set()
                 request_headers["Authorization"] = "Bearer prov#1"
 
         header_provider = kernel_auth_kwargs(
-            _SlowProvider(), {"credentials_provider": object()}
+            _BlockingProvider(), {"credentials_provider": object()}
         )["header_provider"]
-        threads = [threading.Thread(target=header_provider) for _ in range(4)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
 
-        assert state["max"] == 1
+        t1 = threading.Thread(target=header_provider)
+        t1.start()
+        assert first_entered.wait(5)
+        t2 = threading.Thread(target=header_provider)
+        t2.start()
+        # While the first call is blocked inside add_headers, the second
+        # call must still be held by the lock.
+        assert not second_entered.wait(0.3)
+        release.set()
+        t1.join(5)
+        t2.join(5)
+        assert not t1.is_alive()
+        assert not t2.is_alive()
+        assert second_entered.is_set()
 
     def test_provider_without_built_auth_provider_raises(self):
         with pytest.raises(ProgrammingError, match="credentials_provider"):
