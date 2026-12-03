@@ -1468,6 +1468,85 @@ class ThriftBackendTestSuite(unittest.TestCase):
         self.assertIn(diagnostic_info, str(cm.exception.message_with_context()))
 
     @patch("databricks.sql.backend.thrift_backend.TCLIService.Client", autospec=True)
+    def test_get_status_forwards_server_sql_state(self, tcli_service_class):
+        tcli_service_instance = tcli_service_class.return_value
+
+        t_get_operation_status_resp = ttypes.TGetOperationStatusResp(
+            status=self.okay_status,
+            operationState=ttypes.TOperationState.ERROR_STATE,
+            errorMessage="boom",
+            displayMessage="boom",
+            diagnosticInfo="trace",
+            sqlState="42000",
+        )
+
+        t_execute_resp = ttypes.TExecuteStatementResp(
+            status=self.okay_status,
+            directResults=None,
+            operationHandle=self.operation_handle,
+        )
+        tcli_service_instance.GetOperationStatus.return_value = (
+            t_get_operation_status_resp
+        )
+        tcli_service_instance.ExecuteStatement.return_value = t_execute_resp
+
+        thrift_backend = ThriftDatabricksClient(
+            "foobar",
+            443,
+            "path",
+            [],
+            auth_provider=AuthProvider(),
+            ssl_options=SSLOptions(),
+            http_client=MagicMock(),
+        )
+        with self.assertRaises(DatabaseError) as cm:
+            thrift_backend.execute_command(
+                Mock(), Mock(), 100, 100, Mock(), Mock(), Mock()
+            )
+
+        self.assertEqual("42000", cm.exception.sql_state)
+
+    @patch("databricks.sql.backend.thrift_backend.TCLIService.Client", autospec=True)
+    def test_get_status_sql_state_is_none_when_server_sends_none(
+        self, tcli_service_class
+    ):
+        tcli_service_instance = tcli_service_class.return_value
+
+        t_get_operation_status_resp = ttypes.TGetOperationStatusResp(
+            status=self.okay_status,
+            operationState=ttypes.TOperationState.ERROR_STATE,
+            errorMessage="boom",
+            displayMessage="boom",
+            diagnosticInfo="trace",
+        )
+
+        t_execute_resp = ttypes.TExecuteStatementResp(
+            status=self.okay_status,
+            directResults=None,
+            operationHandle=self.operation_handle,
+        )
+        tcli_service_instance.GetOperationStatus.return_value = (
+            t_get_operation_status_resp
+        )
+        tcli_service_instance.ExecuteStatement.return_value = t_execute_resp
+
+        thrift_backend = ThriftDatabricksClient(
+            "foobar",
+            443,
+            "path",
+            [],
+            auth_provider=AuthProvider(),
+            ssl_options=SSLOptions(),
+            http_client=MagicMock(),
+        )
+        with self.assertRaises(DatabaseError) as cm:
+            thrift_backend.execute_command(
+                Mock(), Mock(), 100, 100, Mock(), Mock(), Mock()
+            )
+
+        self.assertIsNone(getattr(cm.exception, "sql_state", None))
+
+    @patch("databricks.sql.backend.thrift_backend.TCLIService.Client", autospec=True)
     def test_direct_results_uses_display_message_if_available(self, tcli_service_class):
         tcli_service_instance = tcli_service_class.return_value
 
