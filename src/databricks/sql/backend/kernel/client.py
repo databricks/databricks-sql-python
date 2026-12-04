@@ -480,6 +480,13 @@ class KernelDatabricksClient(DatabricksClient):
                 self._auth_provider,
                 self._auth_options,
             )
+            if "header_provider" in auth_kwargs and not (
+                _kernel_session_accepts_kwarg("header_provider")
+            ):
+                raise NotSupportedError(
+                    "credentials_provider requires a newer databricks-sql-kernel "
+                    "wheel that accepts a header provider."
+                )
             # Translate the connector's SSLOptions into the kernel's
             # ``tls_*`` Session kwargs. Empty when TLS is at defaults.
             tls_kwargs = _kernel_tls_kwargs(self._ssl_options)

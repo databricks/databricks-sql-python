@@ -2,6 +2,7 @@
 
 # Unreleased
 - Document the cursor options `arraysize`, `buffer_size_bytes` and `row_limit` for each backend. On kernel connections, `arraysize` and `buffer_size_bytes` do not change server round trips, while `fetchmany(n)` and `row_limit` behave as on Thrift.
+- Support `credentials_provider` on kernel connections (`use_kernel=True`), with the same header refresh and token federation as Thrift.
 - Honor `_port` and `_connection_uri` on kernel connections (`use_kernel=True`), as Thrift does. Requires a databricks-sql-kernel release that includes databricks/databricks-sql-kernel#505.
 - Speed up `fetchone()`, `fetchmany()` and `fetchall()` by building each result `Row` with fewer Python calls. The rows are unchanged. Large results and many concurrent cursors in one process benefit most.
 

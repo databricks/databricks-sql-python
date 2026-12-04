@@ -427,10 +427,12 @@ class Connection:
         )
 
         client_context = build_client_context(server_hostname, __version__, **kwargs)
-        # The kernel owns its HTTP transport.
+        # The kernel owns its HTTP transport. A credentials_provider still needs
+        # the connector's client for its token-federation exchange, as on Thrift.
         self.http_client: Optional[UnifiedHttpClient] = (
             None
             if kwargs.get("use_kernel", False)
+            and not kwargs.get("credentials_provider")
             else UnifiedHttpClient(client_context)
         )
 
