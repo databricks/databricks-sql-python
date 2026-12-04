@@ -342,9 +342,11 @@ class KernelDatabricksClient(DatabricksClient):
         self._auth_options = kwargs.get("auth_options") or {}
         # Connector retry-tuning kwargs (the ``_retry_*`` family),
         # forwarded so the kernel's own retry loop honours them. Mapped
-        # to the kernel ``Session``'s ``retry_*`` kwargs in
-        # ``open_session`` via ``_kernel_retry_kwargs``.
+        # to the kernel ``Session``'s ``retry_*`` kwargs here, as Thrift
+        # validates them in its constructor: a min > max ``ValueError``
+        # surfaces unwrapped and clamp warnings are logged once.
         self._retry_options = kwargs.get("retry_options") or {}
+        self._retry_kwargs = _kernel_retry_kwargs(self._retry_options)
         # The kernel binding owns type and range validation.
         self._request_timeout_secs = kwargs.get("request_timeout_secs")
         self._max_connections = kwargs.get("max_connections")
@@ -490,9 +492,27 @@ class KernelDatabricksClient(DatabricksClient):
             # Translate the connector's SSLOptions into the kernel's
             # ``tls_*`` Session kwargs. Empty when TLS is at defaults.
             tls_kwargs = _kernel_tls_kwargs(self._ssl_options)
-            # Translate the connector's ``_retry_*`` kwargs into the
-            # kernel's ``retry_*`` kwargs. Empty when at defaults.
-            retry_kwargs = _kernel_retry_kwargs(self._retry_options)
+            # The kernel's ``retry_*`` kwargs, built in ``__init__``: the
+            # tuned four (Thrift defaults when unset) plus any of the new
+            # knobs the caller supplied.
+            retry_kwargs = self._retry_kwargs
+            # The retry-policy kwargs added with retry fine-tuning
+            # (dangerous codes, the Retry-After gate, the redirect
+            # limit) are newer than some installed kernel wheels; fail
+            # clearly instead of dropping the caller's setting.
+            for connector_name, retry_name in (
+                ("_retry_dangerous_codes", "retry_dangerous_codes"),
+                ("_respect_server_retry_after_header", "retry_require_retry_after"),
+                ("_retry_max_redirects", "retry_max_redirects"),
+            ):
+                if retry_name in retry_kwargs and not _kernel_session_accepts_kwarg(
+                    retry_name
+                ):
+                    raise NotSupportedError(
+                        f"{connector_name} requires a newer "
+                        "databricks-sql-kernel wheel that accepts "
+                        f"{retry_name}."
+                    )
             telemetry_kwargs = _kernel_telemetry_kwargs(self._telemetry_options)
             geospatial_kwargs = _kernel_geospatial_kwargs(
                 self._enable_geospatial_support
@@ -1287,58 +1307,94 @@ def _kernel_retry_kwargs(retry_options: Dict[str, Any]) -> Dict[str, Any]:
     """Translate the connector's ``_retry_*`` tuning into the kernel
     ``Session``'s ``retry_*`` kwargs.
 
-    Only knobs the caller actually set are emitted, so an untuned
-    connection produces an empty dict (kernel keeps its default policy:
-    1s/60s backoff, 6 total attempts, 900s budget).
+    The kernel path applies the **Thrift** defaults, bounds and
+    validation (measured Thrift semantics), so an untuned
+    ``use_kernel=True`` connection sends 30 retries after the first
+    attempt, 1s/60s backoff bounds and a 900s budget — matching the
+    Thrift backend rather than the kernel's own 5-retry default.
 
     Mappings (connector → kernel):
 
     - ``retry_delay_min`` (float secs) → ``retry_min_wait_secs``
+      (float, unrounded — the kernel takes fractional seconds)
     - ``retry_delay_max`` (float secs) → ``retry_max_wait_secs``
-    - ``retry_stop_after_attempts_count`` (int, **total** attempts) →
-      ``retry_max_attempts`` (1:1 — the kernel converts to its
-      retries-after-first internally)
+    - ``retry_stop_after_attempts_count`` (int; on Thrift this counts
+      **retries after the first request**, i.e. ``n`` allows at most
+      ``n + 1`` requests) → ``retry_max_attempts`` = ``count + 1``
+      (the kernel binding takes total attempts)
     - ``retry_stop_after_attempts_duration`` (float secs) →
       ``retry_overall_timeout_secs``
+    - ``retry_dangerous_codes`` (iterable of int) →
+      ``retry_dangerous_codes`` (extra codes ExecuteStatement retries)
+    - ``respect_server_retry_after_header`` (bool) →
+      ``retry_require_retry_after``
+    - ``retry_max_redirects`` (int) → ``retry_max_redirects``
 
-    The connector expresses delays/durations as **floats in seconds**;
-    the kernel takes **whole seconds** (``u64``). We round to the
-    nearest second, with a floor of 1s for any positive sub-second
-    value so a configured delay never collapses to "no wait".
-
-    ``_retry_delay_default`` has no kernel counterpart and is ignored:
-    the kernel's no-``Retry-After`` backoff is exponential from
-    ``retry_min_wait``, which already plays that role.
+    Out-of-range values are clamped to the same bounds with the same
+    warning as Thrift, and ``retry_delay_min > retry_delay_max`` raises
+    the same ``ValueError``. ``_retry_delay_default`` has no kernel
+    counterpart; ``session.py`` warns when it is supplied.
     """
+    # Mirrors thrift_backend's ``_retry_policy`` so the two paths share
+    # defaults/bounds. Duplicated here because the kernel backend must
+    # not import the (thrift-importing) thrift_backend module. The
+    # ``_retry_delay_default`` row is Thrift-only and has no kernel
+    # counterpart, so it is deliberately absent.
+    policy = {  # given key -> (type, default, min, max)
+        "retry_delay_min": (float, 1, 0.1, 60),
+        "retry_delay_max": (float, 60, 5, 3600),
+        "retry_stop_after_attempts_count": (int, 30, 1, 60),
+        "retry_stop_after_attempts_duration": (float, 900, 1, 86400),
+    }
+
     kwargs: Dict[str, Any] = {}
+    bounded: Dict[str, Any] = {}
+    for key, (type_, default, min_, max_) in policy.items():
+        given = retry_options.get(key)
+        if given is None:
+            bounded[key] = default
+            continue
+        coerced = type_(given)
+        value = min(max_, max(min_, coerced))
+        if value != coerced:
+            logger.warning(
+                "Override out of policy retry parameter: "
+                + "{} given {}, restricted to {}".format("_" + key, coerced, value)
+            )
+        bounded[key] = value
 
-    def _secs(value: Any) -> Optional[int]:
-        if value is None:
-            return None
-        rounded = round(float(value))
-        # Never round a positive delay down to 0 — that would turn a
-        # configured backoff into a busy-retry. Floor at 1s.
-        if rounded <= 0 and float(value) > 0:
-            return 1
-        return rounded
+    # Fail on retry delay min > max, exactly as the Thrift backend does.
+    if (
+        bounded["retry_stop_after_attempts_count"] > 1
+        and bounded["retry_delay_min"] > bounded["retry_delay_max"]
+    ):
+        raise ValueError(
+            "Invalid configuration enables retries with retry delay min(={}) > max(={})".format(
+                bounded["retry_delay_min"], bounded["retry_delay_max"]
+            )
+        )
 
-    min_wait = _secs(retry_options.get("retry_delay_min"))
-    if min_wait is not None:
-        kwargs["retry_min_wait_secs"] = min_wait
+    # The four tuned values are always sent so the kernel path carries
+    # the Thrift defaults rather than the kernel's own.
+    kwargs["retry_min_wait_secs"] = bounded["retry_delay_min"]
+    kwargs["retry_max_wait_secs"] = bounded["retry_delay_max"]
+    # Thrift's count is retries after the first request (count 2 makes
+    # at most 3 requests); the kernel binding takes total attempts.
+    kwargs["retry_max_attempts"] = bounded["retry_stop_after_attempts_count"] + 1
+    kwargs["retry_overall_timeout_secs"] = bounded["retry_stop_after_attempts_duration"]
 
-    max_wait = _secs(retry_options.get("retry_delay_max"))
-    if max_wait is not None:
-        kwargs["retry_max_wait_secs"] = max_wait
+    dangerous_codes = retry_options.get("retry_dangerous_codes")
+    if dangerous_codes:
+        kwargs["retry_dangerous_codes"] = [int(code) for code in dangerous_codes]
 
-    count = retry_options.get("retry_stop_after_attempts_count")
-    if count is not None:
-        # Total-attempts count, forwarded 1:1; the kernel converts to
-        # its retries-after-first representation.
-        kwargs["retry_max_attempts"] = int(count)
+    if retry_options.get("respect_server_retry_after_header"):
+        kwargs["retry_require_retry_after"] = True
 
-    duration = _secs(retry_options.get("retry_stop_after_attempts_duration"))
-    if duration is not None:
-        kwargs["retry_overall_timeout_secs"] = duration
+    # Thrift ignores a falsy limit (``if _max_redirects:``), so 0 keeps
+    # the default redirect handling here too.
+    max_redirects = retry_options.get("retry_max_redirects")
+    if max_redirects:
+        kwargs["retry_max_redirects"] = int(max_redirects)
 
     return kwargs
 

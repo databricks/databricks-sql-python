@@ -104,13 +104,13 @@ to change without notice.
 
 ## HTTP client, proxy, retries
 
-> **Retry defaults are Thrift defaults.** The **Default Value** column lists the
-> values the *Thrift* backend applies. For the Kernel-supported retry rows
-> (`_retry_stop_after_attempts_count` / `_duration`, `_retry_delay_min` /
-> `_max`), `session.py` forwards each as `kwargs.get(...)` **with no fallback**,
-> so when a caller omits one, `None` is passed and the kernel's Rust retry
-> policy supplies **its own** default — which is not guaranteed to match the
-> Thrift value shown here.
+> **Retry defaults and bounds are the Thrift ones on both backends.** On the
+> kernel path (`use_kernel=True`), the four tuned retry options get the Thrift
+> defaults when omitted, are clamped to the same bounds with the same warning,
+> and `_retry_delay_min > _retry_delay_max` raises the same `ValueError`. The
+> kernel adds 5-25% jitter (at least 50 ms) to each wait, and it waits the computed backoff or
+> the server's `Retry-After` rather than Thrift's floor of `_retry_delay_max`.
+> Kernel CloudFetch downloads keep their own fixed retry policy.
 
 | Option                               | Type        | Thrift | Kernel | Default Value | Note                                                                                                                                            |
 | ------------------------------------ | ----------- | :----: | :----: | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -118,15 +118,15 @@ to change without notice.
 | `_pool_connections`                  | `int`       |   ⚠️   |   ❌   | `10`          | Number of pools in the shared Python HTTP client. On Thrift this affects auxiliary auth/feature-flag/telemetry traffic, not the separate Thrift query transport. Kernel-owned network traffic does not use this client. |
 | `_pool_maxsize`                      | `int`       |   ⚠️   |   ⚠️   | `20` (Python); `100` (kernel when unset) | Max idle connections retained per host. It configures the shared Python client but not the Thrift query transport. With kernel ≥ 1.1.0, a positive value also configures the kernel's Rust HTTP pool. Unset or `0` keeps each client's default. |
 | `_proxy_auth_method`                 | `str`       |   ✅   |   ❌   | `None`        | `basic` or `negotiate` (Kerberos). Applied to both Thrift query traffic and the shared Python client. It is not forwarded to the kernel's Rust transport. See [`docs/proxy.md`](docs/proxy.md). |
-| `_retry_stop_after_attempts_count`   | `int`       |   ✅   |   ✅   | `30`          | Max attempts in a retry sequence. Bounded to `[1, 60]` on Thrift; forwarded to the kernel's retry policy.                                       |
-| `_retry_stop_after_attempts_duration`| `float` (s) |   ✅   |   ⚠️   | `900`         | Max total wall-clock seconds spent retrying. Kernel rounds to whole seconds.                                                                    |
-| `_retry_delay_min`                   | `float` (s) |   ✅   |   ⚠️   | `1`           | Minimum backoff delay. Kernel rounds to whole seconds and floors a positive sub-second value at one second.                                     |
-| `_retry_delay_max`                   | `float` (s) |   ✅   |   ⚠️   | `60`          | Maximum backoff delay. Kernel rounds to whole seconds.                                                                                           |
-| `_retry_delay_default`               | `float` (s) |   ✅   |   ❌   | `5`           | Delay used when a poll fails due to a TCP/OS error. Not forwarded — the kernel's backoff has no flat-default equivalent.                        |
-| `_retry_dangerous_codes`             | `List[int]` |   ✅   |   ❌   | `[]`          | HTTP status codes for which even non-idempotent commands are retried. Thrift-only.                                                             |
-| `_respect_server_retry_after_header` | `bool`      |   ✅   |   ❌   | `False`       | Honor the server's `Retry-After` header. Thrift-only.                                                                                           |
-| `_retry_max_redirects`               | `int`       |   ✅   |   ❌   | `None`        | Max HTTP redirects to follow (must be ≤ `_retry_stop_after_attempts_count`). Thrift-only.                                                       |
-| `_enable_v3_retries`                 | `bool`      |   ✅   |   ❌   | `True`        | Use the urllib3-based v3 retry policy; `False` selects the deprecated legacy policy. Thrift-only.                                               |
+| `_retry_stop_after_attempts_count`   | `int`       |   ✅   |   ✅   | `30`          | Max retries after the first request: `n` allows at most `n + 1` requests. Bounded to `[1, 60]`.                                                 |
+| `_retry_stop_after_attempts_duration`| `float` (s) |   ✅   |   ✅   | `900`         | Max total wall-clock seconds spent retrying. Bounded to `[1, 86400]`.                                                                           |
+| `_retry_delay_min`                   | `float` (s) |   ✅   |   ✅   | `1`           | Minimum backoff delay. Bounded to `[0.1, 60]`; fractional seconds are kept on both backends.                                                    |
+| `_retry_delay_max`                   | `float` (s) |   ✅   |   ✅   | `60`          | Maximum backoff delay. Bounded to `[5, 3600]`.                                                                                                   |
+| `_retry_delay_default`               | `float` (s) |   ✅   |   ❌   | `5`           | Delay used when a poll fails due to a TCP/OS error. Not forwarded (no kernel equivalent); the kernel path logs a warning when it is set.        |
+| `_retry_dangerous_codes`             | `List[int]` |   ✅   |   ✅   | `[]`          | Extra HTTP status codes on which statement execution is retried. A listed code never makes 400/401/403/404/501 retryable.                      |
+| `_respect_server_retry_after_header` | `bool`      |   ✅   |   ✅   | `False`       | When `True`, a failed response is retried only if it carries `Retry-After`.                                                                    |
+| `_retry_max_redirects`               | `int`       |   ✅   |   ✅   | `None`        | Max HTTP redirects to follow per request; unset or `0` keeps the default handling.                                                             |
+| `_enable_v3_retries`                 | `bool`      |   ✅   |   ❌   | `True`        | Use the urllib3-based v3 retry policy; `False` selects the deprecated legacy policy. Thrift-only; `False` logs a warning on the kernel path.    |
 
 ### SOCKS proxies from environment variables
 
@@ -229,9 +229,8 @@ are forwarded when supported by the installed kernel binding.
 5. Arrow-native rendering for `_use_arrow_native_decimals` /
    `_use_arrow_native_timestamps` (complex types **are** forwarded).
 6. `staging_allowed_local_path` (Volume `PUT`/`GET`).
-7. Retry fine-tuning beyond the four forwarded knobs: `_retry_delay_default`,
-   `_retry_dangerous_codes`, `_respect_server_retry_after_header`,
-   `_retry_max_redirects`, `_enable_v3_retries`.
+7. Thrift-only retry knobs `_retry_delay_default` and `_enable_v3_retries`
+   (a warning is logged when either is set on the kernel path).
 8. `force_enable_telemetry`.
 9. `_pool_connections` and `_proxy_auth_method` do not configure the
     kernel-owned network stack.

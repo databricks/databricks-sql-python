@@ -592,6 +592,63 @@ class TestKernelTransportOptionsThreading:
             finally:
                 conn.close()
 
+    def test_retry_fine_tuning_knobs_threaded_into_kernel_client(self, caplog):
+        # The retry fine-tuning knobs (_retry_dangerous_codes,
+        # _respect_server_retry_after_header, _retry_max_redirects)
+        # thread through to the kernel client's retry_options, and the
+        # Thrift-only knobs (_retry_delay_default, _enable_v3_retries=False)
+        # warn once naming the option instead of being dropped silently.
+        import sys
+        import types
+
+        pytest.importorskip(
+            "pyarrow",
+            reason="kernel client module imports pyarrow at load",
+        )
+
+        fake = types.ModuleType("databricks_sql_kernel")
+        fake.KernelError = type("KernelError", (Exception,), {})
+        fake.Session = MagicMock()
+
+        with patch.dict(sys.modules, {"databricks_sql_kernel": fake}), patch(
+            "databricks.sql.backend.kernel.client.KernelDatabricksClient"
+        ) as mock_kernel_client, patch(
+            "%s.session.get_python_sql_connector_auth_provider" % self.PACKAGE
+        ):
+            instance = mock_kernel_client.return_value
+            instance.open_session.return_value = SessionId(
+                BackendType.SEA, "sess-id", None
+            )
+
+            with caplog.at_level("WARNING", logger="databricks.sql"):
+                conn = databricks.sql.connect(
+                    server_hostname="foo",
+                    http_path="/sql/1.0/warehouses/abc",
+                    use_kernel=True,
+                    access_token="dapi-xyz",
+                    enable_telemetry=False,
+                    _retry_dangerous_codes=[502],
+                    _respect_server_retry_after_header=True,
+                    _retry_max_redirects=3,
+                    _retry_delay_default=2.0,
+                    _enable_v3_retries=False,
+                )
+            try:
+                _, kwargs = mock_kernel_client.call_args
+                opts = kwargs["retry_options"]
+                assert opts["retry_dangerous_codes"] == [502]
+                assert opts["respect_server_retry_after_header"] is True
+                assert opts["retry_max_redirects"] == 3
+                warnings = [
+                    r.getMessage()
+                    for r in caplog.records
+                    if r.levelname == "WARNING" and "no effect" in r.getMessage()
+                ]
+                assert any("_retry_delay_default" in w for w in warnings), warnings
+                assert any("_enable_v3_retries" in w for w in warnings), warnings
+            finally:
+                conn.close()
+
     def test_azure_sp_m2m_kwargs_threaded_into_kernel_auth_options(self):
         # The Azure SP credentials a user passes to connect() must reach the
         # kernel auth bridge via auth_options; without this threading the

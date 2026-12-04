@@ -2854,12 +2854,21 @@ class TestKernelTlsEmptyCaFile:
 
 class TestKernelRetryKwargs:
     """``_kernel_retry_kwargs`` maps the connector's ``_retry_*`` tuning
-    onto the kernel ``Session``'s ``retry_*`` kwargs, rounding float
-    seconds to whole seconds and forwarding the total-attempts count
-    1:1 (the kernel does the retries-after-first conversion)."""
+    onto the kernel ``Session``'s ``retry_*`` kwargs, applying the Thrift
+    defaults and bounds, sending float seconds unrounded and the
+    attempts count as retries-after-first (count + 1 total attempts)."""
 
-    def test_empty_options_emit_no_kwargs(self):
-        assert kernel_client._kernel_retry_kwargs({}) == {}
+    def test_defaults_send_thrift_policy(self):
+        # An untuned kernel connection carries the Thrift defaults —
+        # 30 retries after the first attempt, 1s/60s bounds, 900s
+        # budget — rather than the kernel's own 5-retry default.
+        out = kernel_client._kernel_retry_kwargs({})
+        assert out == {
+            "retry_min_wait_secs": 1,
+            "retry_max_wait_secs": 60,
+            "retry_max_attempts": 31,
+            "retry_overall_timeout_secs": 900,
+        }
 
     def test_all_options_mapped(self):
         out = kernel_client._kernel_retry_kwargs(
@@ -2871,39 +2880,211 @@ class TestKernelRetryKwargs:
             }
         )
         assert out == {
-            "retry_min_wait_secs": 2,
-            "retry_max_wait_secs": 90,
-            "retry_max_attempts": 10,
-            "retry_overall_timeout_secs": 600,
+            "retry_min_wait_secs": 2.0,
+            "retry_max_wait_secs": 90.0,
+            "retry_max_attempts": 11,
+            "retry_overall_timeout_secs": 600.0,
         }
 
-    def test_count_forwarded_one_to_one(self):
-        # Total-attempts count is passed verbatim; the kernel converts
-        # to retries-after-first internally (so 1 means a single attempt).
-        out = kernel_client._kernel_retry_kwargs({"retry_stop_after_attempts_count": 1})
-        assert out == {"retry_max_attempts": 1}
+    def test_count_is_retries_after_first(self):
+        # Measured Thrift semantics: a count of n allows at most n+1
+        # requests (count 2 gave 3 requests on Thrift); the kernel
+        # binding takes total attempts, so send count + 1.
+        out = kernel_client._kernel_retry_kwargs({"retry_stop_after_attempts_count": 2})
+        assert out["retry_max_attempts"] == 3
 
-    def test_float_seconds_rounded(self):
+    def test_float_seconds_keep_precision(self):
+        # The kernel takes fractional seconds; a 0.5s min delay must
+        # reach it as 0.5, not be rounded up to 1s.
         out = kernel_client._kernel_retry_kwargs(
-            {"retry_delay_min": 2.4, "retry_delay_max": 2.6}
+            {"retry_delay_min": 0.5, "retry_delay_max": 30.0}
         )
-        assert out == {"retry_min_wait_secs": 2, "retry_max_wait_secs": 3}
+        assert out["retry_min_wait_secs"] == 0.5
+        assert out["retry_max_wait_secs"] == 30.0
 
-    def test_subsecond_delay_floored_to_one(self):
-        # A positive sub-second delay (the connector allows 0.1) must
-        # not round down to 0 — that would turn backoff into busy-retry.
-        out = kernel_client._kernel_retry_kwargs({"retry_delay_min": 0.1})
-        assert out == {"retry_min_wait_secs": 1}
+    def test_out_of_range_values_clamped_with_warning(self, caplog):
+        # Same bounds and same warning message as the Thrift backend.
+        with caplog.at_level("WARNING", logger="databricks.sql"):
+            out = kernel_client._kernel_retry_kwargs(
+                {"retry_delay_min": 0.01, "retry_delay_max": 99999.0}
+            )
+        assert out["retry_min_wait_secs"] == 0.1
+        assert out["retry_max_wait_secs"] == 3600
+        warnings_seen = [
+            r.getMessage() for r in caplog.records if r.levelname == "WARNING"
+        ]
+        # Exact messages, so the key is named as the caller passed it.
+        assert (
+            "Override out of policy retry parameter: _retry_delay_min given 0.01, restricted to 0.1"
+            in warnings_seen
+        )
+        assert (
+            "Override out of policy retry parameter: _retry_delay_max given 99999.0, restricted to 3600"
+            in warnings_seen
+        )
 
-    def test_only_set_keys_emitted(self):
-        out = kernel_client._kernel_retry_kwargs({"retry_delay_max": 30.0})
-        assert out == {"retry_max_wait_secs": 30}
+    def test_count_clamped_to_thrift_bounds(self, caplog):
+        with caplog.at_level("WARNING", logger="databricks.sql"):
+            out = kernel_client._kernel_retry_kwargs(
+                {"retry_stop_after_attempts_count": 100}
+            )
+        # Clamped to 60 retries after the first -> 61 total attempts.
+        assert out["retry_max_attempts"] == 61
+        assert (
+            "Override out of policy retry parameter: "
+            "_retry_stop_after_attempts_count given 100, restricted to 60"
+        ) in [r.getMessage() for r in caplog.records]
+
+    def test_in_range_values_do_not_warn(self, caplog):
+        with caplog.at_level("WARNING", logger="databricks.sql"):
+            kernel_client._kernel_retry_kwargs(
+                {"retry_delay_min": 0.5, "retry_delay_max": 10.0}
+            )
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+    def test_min_greater_than_max_raises_value_error(self):
+        # Same error as the Thrift backend (_initialize_retry_args).
+        with pytest.raises(ValueError, match="retry delay min"):
+            kernel_client._kernel_retry_kwargs(
+                {"retry_delay_min": 10.0, "retry_delay_max": 5.0}
+            )
+
+    def test_dangerous_codes_forwarded(self):
+        out = kernel_client._kernel_retry_kwargs({"retry_dangerous_codes": [502, 504]})
+        assert out["retry_dangerous_codes"] == [502, 504]
+
+    def test_empty_dangerous_codes_omitted(self):
+        out = kernel_client._kernel_retry_kwargs({"retry_dangerous_codes": []})
+        assert "retry_dangerous_codes" not in out
+
+    def test_respect_retry_after_header_forwarded(self):
+        out = kernel_client._kernel_retry_kwargs(
+            {"respect_server_retry_after_header": True}
+        )
+        assert out["retry_require_retry_after"] is True
+
+    def test_respect_retry_after_header_default_omitted(self):
+        out = kernel_client._kernel_retry_kwargs(
+            {"respect_server_retry_after_header": False}
+        )
+        assert "retry_require_retry_after" not in out
+
+    def test_max_redirects_forwarded(self):
+        out = kernel_client._kernel_retry_kwargs({"retry_max_redirects": 3})
+        assert out["retry_max_redirects"] == 3
+
+    def test_zero_max_redirects_omitted_like_thrift(self):
+        # Thrift ignores a falsy _retry_max_redirects (if _max_redirects:).
+        out = kernel_client._kernel_retry_kwargs({"retry_max_redirects": 0})
+        assert "retry_max_redirects" not in out
 
     def test_retry_delay_default_has_no_mapping(self):
         # _retry_delay_default isn't forwarded by session.py and isn't a
         # recognised key here — it has no kernel equivalent.
         out = kernel_client._kernel_retry_kwargs({"retry_delay_default": 5.0})
-        assert out == {}
+        assert "retry_delay_default" not in out
+        assert "retry_min_wait_secs" in out  # the rest still maps
+
+
+class TestKernelRetryForwardingToSession:
+    """``open_session`` threads the translated retry options through to
+    the kernel ``Session`` constructor's ``retry_*`` kwargs."""
+
+    def _open_capturing(self, monkeypatch, retry_options):
+        captured = {}
+
+        def fake_session(**kw):
+            captured.update(kw)
+            sess = MagicMock()
+            sess.session_id = "sess-id"
+            return sess
+
+        monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+        c = kernel_client.KernelDatabricksClient(
+            server_hostname="example.cloud.databricks.com",
+            http_path="/sql/1.0/warehouses/abc",
+            auth_provider=AccessTokenAuthProvider("dapi-test"),
+            ssl_options=None,
+            retry_options=retry_options,
+        )
+        c.open_session(session_configuration=None, catalog=None, schema=None)
+        return captured
+
+    def test_new_knobs_reach_kernel_session(self, monkeypatch):
+        # AC-1/2/3: the three retry fine-tuning knobs reach the kernel
+        # Session as retry_dangerous_codes / retry_require_retry_after /
+        # retry_max_redirects.
+        captured = self._open_capturing(
+            monkeypatch,
+            {
+                "retry_dangerous_codes": [502],
+                "respect_server_retry_after_header": True,
+                "retry_max_redirects": 3,
+            },
+        )
+        assert captured["retry_dangerous_codes"] == [502]
+        assert captured["retry_require_retry_after"] is True
+        assert captured["retry_max_redirects"] == 3
+
+    def test_tuned_values_reach_kernel_session(self, monkeypatch):
+        captured = self._open_capturing(
+            monkeypatch,
+            {
+                "retry_delay_min": 0.5,
+                "retry_delay_max": 90.0,
+                "retry_stop_after_attempts_count": 10,
+                "retry_stop_after_attempts_duration": 600.0,
+            },
+        )
+        # AC-4: 0.5 reaches the kernel unrounded.
+        assert captured["retry_min_wait_secs"] == 0.5
+        assert captured["retry_max_wait_secs"] == 90.0
+        # AC-5: count 10 means 10 retries after the first attempt.
+        assert captured["retry_max_attempts"] == 11
+        assert captured["retry_overall_timeout_secs"] == 600.0
+
+    def test_defaults_reach_kernel_session(self, monkeypatch):
+        # AC-5: an untuned kernel connection carries the Thrift defaults
+        # (30 retries after the first attempt, 1s/60s, 900s).
+        captured = self._open_capturing(monkeypatch, {})
+        assert captured["retry_min_wait_secs"] == 1
+        assert captured["retry_max_wait_secs"] == 60
+        assert captured["retry_max_attempts"] == 31
+        assert captured["retry_overall_timeout_secs"] == 900
+
+    def test_new_knobs_fail_loudly_on_old_kernel(self, monkeypatch):
+        # A kernel wheel that doesn't declare the new retry kwargs must
+        # produce a clear error, not a silently dropped setting.
+        monkeypatch.setattr(
+            kernel_client,
+            "_kernel_session_accepts_kwarg",
+            lambda name: name
+            not in (
+                "retry_dangerous_codes",
+                "retry_require_retry_after",
+                "retry_max_redirects",
+            ),
+        )
+        captured = {}
+
+        def fake_session(**kw):
+            captured.update(kw)
+            sess = MagicMock()
+            sess.session_id = "sess-id"
+            return sess
+
+        monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+        c = kernel_client.KernelDatabricksClient(
+            server_hostname="example.cloud.databricks.com",
+            http_path="/sql/1.0/warehouses/abc",
+            auth_provider=AccessTokenAuthProvider("dapi-test"),
+            ssl_options=None,
+            retry_options={"retry_dangerous_codes": [502]},
+        )
+        with pytest.raises(
+            kernel_client.NotSupportedError, match="_retry_dangerous_codes"
+        ):
+            c.open_session(session_configuration=None, catalog=None, schema=None)
 
 
 class TestKernelHttpHeadersForwarding:
