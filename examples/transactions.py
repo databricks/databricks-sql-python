@@ -5,20 +5,22 @@ with sql.connect(
     server_hostname=os.getenv("DATABRICKS_SERVER_HOSTNAME"),
     http_path=os.getenv("DATABRICKS_HTTP_PATH"),
     access_token=os.getenv("DATABRICKS_TOKEN"),
+    ignore_transactions=False,
 ) as connection:
 
-    # Disable autocommit to use explicit transactions
-    connection.autocommit = False
-
     with connection.cursor() as cursor:
-        try:
-            # Create tables for demonstration
-            cursor.execute("CREATE TABLE IF NOT EXISTS accounts (id int, balance int)")
-            cursor.execute(
-                "CREATE TABLE IF NOT EXISTS transfers (from_id int, to_id int, amount int)"
-            )
-            connection.commit()
+        # DDL requires autocommit mode.
+        cursor.execute(
+            "CREATE TABLE IF NOT EXISTS accounts (id int, balance int) USING DELTA "
+            "TBLPROPERTIES ('delta.feature.catalogManaged' = 'supported')"
+        )
+        cursor.execute(
+            "CREATE TABLE IF NOT EXISTS transfers (from_id int, to_id int, amount int) "
+            "USING DELTA TBLPROPERTIES ('delta.feature.catalogManaged' = 'supported')"
+        )
 
+        connection.autocommit = False
+        try:
             # Start a new transaction - transfer money between accounts
             cursor.execute("INSERT INTO accounts VALUES (1, 1000), (2, 500)")
             cursor.execute("UPDATE accounts SET balance = balance - 100 WHERE id = 1")
@@ -29,13 +31,6 @@ with sql.connect(
             connection.commit()
             print("Transaction committed successfully")
 
-            # Verify the results
-            cursor.execute("SELECT * FROM accounts ORDER BY id")
-            print("Accounts:", cursor.fetchall())
-
-            cursor.execute("SELECT * FROM transfers")
-            print("Transfers:", cursor.fetchall())
-
         except Exception as e:
             # Roll back on error - all changes are discarded
             connection.rollback()
@@ -45,3 +40,10 @@ with sql.connect(
         finally:
             # Restore autocommit to default state
             connection.autocommit = True
+
+        # Verify the results
+        cursor.execute("SELECT * FROM accounts ORDER BY id")
+        print("Accounts:", cursor.fetchall())
+
+        cursor.execute("SELECT * FROM transfers")
+        print("Transfers:", cursor.fetchall())
