@@ -605,6 +605,70 @@ def test_open_session_port_on_a_kernel_without_port_raises_not_supported(
         c.open_session(session_configuration=None, catalog=None, schema=None)
 
 
+class _CountingProvider(AccessTokenAuthProvider):
+    def __init__(self):
+        super().__init__("unused")
+        self.calls = 0
+
+    def add_headers(self, request_headers):
+        self.calls += 1
+        request_headers["Authorization"] = f"Bearer prov#{self.calls}"
+
+
+def _provider_client(provider):
+    return kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=provider,
+        ssl_options=None,
+        auth_options={"credentials_provider": object(), "access_token": "pat#1"},
+    )
+
+
+def test_open_session_passes_credentials_provider_as_header_provider(monkeypatch):
+    """The kernel gets the connector's provider as a callable, not a token snapshot."""
+    captured = {}
+
+    def fake_session(**kw):
+        captured.update(kw)
+        return MagicMock(session_id="sess-id")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    provider = _CountingProvider()
+    _provider_client(provider).open_session(
+        session_configuration=None, catalog=None, schema=None
+    )
+
+    assert captured["auth_type"] == "external"
+    assert "access_token" not in captured
+    assert provider.calls == 0
+    assert captured["header_provider"]() == {"Authorization": "Bearer prov#1"}
+    assert captured["header_provider"]() == {"Authorization": "Bearer prov#2"}
+
+
+def test_open_session_credentials_provider_on_an_old_kernel_raises_not_supported(
+    monkeypatch,
+):
+    def fake_session_without_header_provider(
+        host,
+        http_path,
+        *,
+        auth_type=None,
+        access_token=None,
+        enable_geospatial_support=False,
+    ):
+        raise AssertionError("must not construct a session")
+
+    monkeypatch.setattr(
+        kernel_client._kernel, "Session", fake_session_without_header_provider
+    )
+    with pytest.raises(
+        NotSupportedError,
+        match="credentials_provider requires a newer databricks-sql-kernel",
+    ):
+        _provider_client(_CountingProvider()).open_session(
+            session_configuration=None, catalog=None, schema=None
+        )
 _HOST = "example.cloud.databricks.com"
 
 

@@ -93,7 +93,7 @@ to change without notice.
 | `oauth_jwt_algorithm` (OAuth M2M, JWT private key)  | `str`                |   ❌   |   ✅   | `RS256`                   | **Kernel-only.** JWT signing algorithm (`RS256`/`384`/`512`, `PS256`/`384`/`512`, `ES256`, `ES384`).                                                            |
 | `token_url` (OAuth M2M)                             | `str`                |   ❌   |   ✅   | `None` ⇒ OIDC discovery   | **Kernel-only.** OAuth IdP token endpoint override. Required for JWT M2M against an external-IdP-backed workspace (e.g. Entra ID for Azure Databricks), since Databricks-native OIDC does not advertise the `private_key_jwt` method. Applies to shared-secret M2M too. |
 | `oauth_scopes`                                      | `List[str]`          |   ❌   |   ✅   | `["sql","offline_access"]` for U2M | **Thrift ignores custom scopes** — it always uses the built-in scope set. Kernel honors custom scopes for U2M and M2M; an omitted M2M value uses the kernel's own default. |
-| `credentials_provider`                              | `CredentialsProvider`|   ✅   |   ❌   | `None`                    | Custom external credentials provider. **Rejected on the kernel path** (`NotSupportedError`) — it is an opaque token source, so the kernel cannot own the token lifecycle; use `oauth_client_id` + `oauth_client_secret` for M2M, or the Thrift backend. |
+| `credentials_provider`                              | `CredentialsProvider`|   ✅   |   ✅   | `None`                    | Custom external credentials provider. Takes precedence over `access_token` and `auth_type` on both backends. On Kernel the connector's provider chain (header caching, token federation with `identity_federation_client_id`, exchange fallback) runs as on Thrift and supplies the headers for every kernel request; combining it with `oauth_client_secret` or `oauth_jwt_key_file` raises `NotSupportedError`. |
 | `identity_federation_client_id`                     | `str`                |   ✅   |   ✅   | `None`                    | Workload identity / token-federation client id (kernel support added in #910).                                                                                 |
 | `experimental_oauth_persistence`                    | `OAuthPersistence`   |   ✅   |   ❌   | `None`                    | **Thrift-only.** The kernel owns its own token lifecycle and does not accept a persistence store.                                                              |
 | `oauth_token_cache_enabled`                         | `bool \| None`       |   ❌   |   ✅   | `None`                    | **Kernel-only, U2M-only.** Controls whether the kernel persists OAuth U2M refresh tokens to disk (AES-256 encrypted, in the OS config dir — `~/Library/Application Support/databricks-sql-kernel/oauth/` on macOS, `~/.config/databricks-sql-kernel/oauth/` on Linux; requires databricks-sql-kernel PR #283). **Disabled by default:** when unset (None) or False, the connector disables on-disk persistence (tokens in-memory only, matching Thrift); True enables the cache. Omitting it does **not** inherit the kernel's enabled-by-default. Distinct from `experimental_oauth_persistence` — this toggles the kernel's built-in encrypted storage, not a pluggable callback.  |
@@ -127,6 +127,26 @@ to change without notice.
 | `_respect_server_retry_after_header` | `bool`      |   ✅   |   ❌   | `False`       | Honor the server's `Retry-After` header. Thrift-only.                                                                                           |
 | `_retry_max_redirects`               | `int`       |   ✅   |   ❌   | `None`        | Max HTTP redirects to follow (must be ≤ `_retry_stop_after_attempts_count`). Thrift-only.                                                       |
 | `_enable_v3_retries`                 | `bool`      |   ✅   |   ❌   | `True`        | Use the urllib3-based v3 retry policy; `False` selects the deprecated legacy policy. Thrift-only.                                               |
+
+### SOCKS proxies from environment variables
+
+The connector has no proxy URL parameter; both backends read proxies from the
+environment. The backends differ for SOCKS proxies:
+
+- **Kernel** (with a `databricks-sql-kernel` release that supports SOCKS) supports
+  only the `socks4://`, `socks4a://`, `socks5://` and `socks5h://` SOCKS schemes, in
+  `HTTPS_PROXY`, or in `ALL_PROXY` when `HTTPS_PROXY` is unset, for all kernel
+  traffic: queries, CloudFetch downloads and OAuth. `NO_PROXY` hosts connect
+  directly. `http://` and `https://` proxy URLs work as before. A value with an
+  unsupported scheme, such as bare `socks://`, is ignored: the kernel then uses
+  `ALL_PROXY` or connects directly. `socks5` and `socks4` resolve
+  the target host locally; `socks5h` and `socks4a` let the proxy resolve it. SOCKS5
+  credentials go in the URL userinfo (`socks5h://user:password@proxy:1080`;
+  percent-encode reserved characters). SOCKS4 has no password, and the user ID is
+  not sent. If a proxy with a supported scheme is unreachable or rejects the
+  credentials, the connection fails; it never falls back to a direct connection.
+- **Thrift** has no SOCKS support. A SOCKS `HTTPS_PROXY` fails with urllib3's
+  `ProxySchemeUnknown`, and `ALL_PROXY` is ignored, so Thrift connects directly.
 
 ## TLS / SSL
 
@@ -223,6 +243,8 @@ are forwarded when supported by the installed kernel binding.
 2. Custom `oauth_scopes`.
 3. Kernel U2M encrypted token storage (`oauth_token_cache_enabled`).
 4. Telemetry flush interval (`telemetry_flush_interval_ms`).
+5. SOCKS proxies from `HTTPS_PROXY` / `ALL_PROXY` (see
+   [SOCKS proxies from environment variables](#socks-proxies-from-environment-variables)).
 
 ### Behavioral divergences to watch
 

@@ -12,8 +12,11 @@ Tests verify:
     routes through ``auth_type='oauth-u2m'``; on the kernel path
     ``azure-oauth`` is an alias for ``databricks-oauth`` (the in-house
     workspace-federated flow serves Azure workspaces too) (PECOBLR-4120).
-  - A custom ``credentials_provider`` and any other non-PAT shape raise
-    ``NotSupportedError`` with a clear, actionable message.
+  - A custom ``credentials_provider`` routes through ``auth_type='external'``
+    with the connector's provider chain as the ``header_provider``, and wins
+    over ``access_token`` / ``auth_type`` as on Thrift.
+  - Any other non-PAT shape raises ``NotSupportedError`` with a clear,
+    actionable message.
 """
 
 from __future__ import annotations
@@ -166,22 +169,6 @@ class TestKernelAuthKwargs:
         # falls through to the generic "other auth flows" rejection.
         with pytest.raises(NotSupportedError, match="Use the Thrift backend"):
             kernel_auth_kwargs(_FakeOAuthProvider())
-
-    def test_external_credentials_provider_raises_not_supported(self):
-        """A user-supplied ``credentials_provider`` is the connector's
-        primary M2M path on Thrift/SEA, but it's an opaque token source
-        with no extractable raw creds — the kernel can't own the token
-        lifecycle, so the bridge rejects it and points at the
-        ``oauth_client_id`` / ``oauth_client_secret`` M2M kwargs."""
-
-        def _creds_provider():
-            return lambda: {"Authorization": "Bearer noop"}
-
-        with pytest.raises(NotSupportedError, match="oauth_client_secret"):
-            kernel_auth_kwargs(
-                _FakeOAuthProvider(),
-                {"credentials_provider": _creds_provider},
-            )
 
     def test_silent_non_pat_provider_also_raises_not_supported(self):
         """Even if a non-PAT provider produces no header, the bridge
@@ -838,14 +825,13 @@ class TestKernelAzureSpM2M:
         [
             {"oauth_client_secret": "oauth-secret"},
             {"oauth_jwt_key_file": "/tmp/key.pem"},
-            {"credentials_provider": object()},
         ],
     )
     def test_azure_sp_m2m_ignores_conflicting_oauth_signal(self, conflicting_signal):
         # Intentional asymmetry: every OTHER flow treats a conflicting credential
         # signal as a hard "Ambiguous auth" error, but an explicit azure-sp-m2m
         # selector carries its creds in the azure_* namespace, so a stray
-        # oauth_*/credentials_provider value is NOT a routing collision — it is
+        # oauth_* value is NOT a routing collision — it is
         # silently ignored (logger.warning breadcrumb only) and the Azure SP flow
         # still wins. This guards against a refactor accidentally promoting the
         # ignored signal to an error (see the routing note in auth_bridge.py).
@@ -858,6 +844,177 @@ class TestKernelAzureSpM2M:
             "azure_client_secret": "azure-secret",
             "azure_tenant_id": "tenant-123",
         }
+
+
+def _thrift_chain(header_factory):
+    """The provider chain Thrift builds for ``credentials_provider``."""
+    from databricks.sql.auth.authenticators import ExternalAuthProvider
+    from databricks.sql.auth.token_federation import TokenFederationProvider
+
+    return TokenFederationProvider(
+        hostname="https://example.cloud.databricks.com",
+        external_provider=ExternalAuthProvider(lambda: header_factory),
+        http_client=Mock(),
+    )
+
+
+class TestKernelCredentialsProvider:
+    """A custom ``credentials_provider`` maps to the kernel's
+    ``auth_type='external'``: the connector's own provider chain becomes the
+    per-request ``header_provider``, so caching, header handling and token
+    federation stay identical to Thrift."""
+
+    @pytest.mark.parametrize(
+        "extra_options",
+        [
+            pytest.param({}, id="alone"),
+            pytest.param({"access_token": "pat#1"}, id="with-access-token"),
+            pytest.param({"auth_type": "databricks-oauth"}, id="with-u2m"),
+            pytest.param({"auth_type": "azure-oauth"}, id="with-azure-u2m"),
+            pytest.param(
+                {
+                    "auth_type": "azure-sp-m2m",
+                    "azure_client_id": "azure-sp",
+                    "azure_client_secret": "azure-secret",
+                },
+                id="with-azure-sp-m2m",
+            ),
+            pytest.param({"oauth_client_id": "id"}, id="with-client-id-only"),
+            pytest.param(
+                {"identity_federation_client_id": "fed-client"},
+                id="with-federation-client-id",
+            ),
+        ],
+    )
+    def test_provider_takes_precedence_and_routes_to_external(self, extra_options):
+        chain = _thrift_chain(lambda: {"Authorization": "Bearer prov#1"})
+        opts = dict(extra_options, credentials_provider=object())
+
+        kwargs = kernel_auth_kwargs(chain, opts)
+
+        # Federation runs in the connector's chain, so nothing else is
+        # forwarded (no PAT snapshot, no kernel-side federation client id).
+        assert set(kwargs) == {"auth_type", "header_provider"}
+        assert kwargs["auth_type"] == "external"
+        assert kwargs["header_provider"]() == {"Authorization": "Bearer prov#1"}
+
+    _AZURE_SP = {
+        "auth_type": "azure-sp-m2m",
+        "azure_client_id": "azure-sp",
+        "azure_client_secret": "azure-secret",
+    }
+
+    @pytest.mark.parametrize(
+        "extra_options",
+        [
+            pytest.param({"oauth_client_secret": "s"}, id="with-secret"),
+            pytest.param({"oauth_jwt_key_file": "/tmp/key.pem"}, id="with-jwt"),
+            pytest.param(
+                dict(_AZURE_SP, oauth_client_secret="s"), id="azure-sp-with-secret"
+            ),
+            pytest.param(
+                dict(_AZURE_SP, oauth_jwt_key_file="/tmp/key.pem"),
+                id="azure-sp-with-jwt",
+            ),
+        ],
+    )
+    def test_provider_with_kernel_m2m_kwargs_fails_loudly(self, extra_options):
+        # A provider is never silently dropped for another principal: paired
+        # with kernel-managed M2M kwargs it is rejected before any flow (the
+        # Azure SP one included) is chosen.
+        opts = dict(extra_options, credentials_provider=object())
+        with pytest.raises(NotSupportedError, match="credentials_provider"):
+            kernel_auth_kwargs(_thrift_chain(lambda: {}), opts)
+
+    @pytest.mark.parametrize(
+        "factory_headers, expected, factory_calls",
+        [
+            # Thrift parity: with Authorization present the federation wrapper
+            # forwards only Authorization and caches it (1 factory call).
+            pytest.param(
+                {"Authorization": "Bearer prov#1", "X-Ddf-Probe": "1"},
+                {"Authorization": "Bearer prov#1"},
+                1,
+                id="auth-and-extra",
+            ),
+            # Without Authorization the headers pass through, uncached.
+            pytest.param(
+                {"X-Custom-Auth": "c#1"}, {"X-Custom-Auth": "c#1"}, 3, id="extra-only"
+            ),
+        ],
+    )
+    def test_header_provider_matches_thrift_chain(
+        self, factory_headers, expected, factory_calls
+    ):
+        calls = []
+
+        def factory():
+            calls.append(1)
+            return dict(factory_headers)
+
+        header_provider = kernel_auth_kwargs(
+            _thrift_chain(factory), {"credentials_provider": object()}
+        )["header_provider"]
+
+        assert [header_provider() for _ in range(3)] == [expected] * 3
+        assert len(calls) == factory_calls
+
+    def test_header_factory_error_propagates(self):
+        def factory():
+            raise RuntimeError("ddf header factory failure")
+
+        header_provider = kernel_auth_kwargs(
+            _thrift_chain(factory), {"credentials_provider": object()}
+        )["header_provider"]
+
+        with pytest.raises(RuntimeError, match="ddf header factory failure"):
+            header_provider()
+
+    def test_header_provider_calls_are_serialized(self):
+        # Event-driven (per review): nothing here depends on thread
+        # scheduling. The first call blocks inside add_headers until
+        # released, so the second call provably cannot enter add_headers
+        # while the first is still in it — the test fails deterministically
+        # if the serialization lock is removed.
+        import threading
+
+        first_entered = threading.Event()
+        release = threading.Event()
+        second_entered = threading.Event()
+        calls = []
+
+        class _BlockingProvider(AuthProvider):
+            def add_headers(self, request_headers):
+                if not calls:
+                    calls.append(1)
+                    first_entered.set()
+                    release.wait(5)
+                else:
+                    second_entered.set()
+                request_headers["Authorization"] = "Bearer prov#1"
+
+        header_provider = kernel_auth_kwargs(
+            _BlockingProvider(), {"credentials_provider": object()}
+        )["header_provider"]
+
+        t1 = threading.Thread(target=header_provider)
+        t1.start()
+        assert first_entered.wait(5)
+        t2 = threading.Thread(target=header_provider)
+        t2.start()
+        # While the first call is blocked inside add_headers, the second
+        # call must still be held by the lock.
+        assert not second_entered.wait(0.3)
+        release.set()
+        t1.join(5)
+        t2.join(5)
+        assert not t1.is_alive()
+        assert not t2.is_alive()
+        assert second_entered.is_set()
+
+    def test_provider_without_built_auth_provider_raises(self):
+        with pytest.raises(ProgrammingError, match="credentials_provider"):
+            kernel_auth_kwargs(None, {"credentials_provider": object()})
 
 
 class TestKernelScopesNormalization:
