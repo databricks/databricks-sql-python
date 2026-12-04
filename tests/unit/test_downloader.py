@@ -1,3 +1,4 @@
+import logging
 import unittest
 from unittest.mock import patch, MagicMock, Mock
 import requests
@@ -45,8 +46,9 @@ class DownloaderTests(unittest.TestCase):
 
         mock_time.side_effect = time_side_effect
 
-    @patch("time.time", return_value=1000)
+    @patch("databricks.sql.cloudfetch.downloader.time")
     def test_run_link_expired(self, mock_time):
+        mock_time.time.return_value = 1000
         mock_http_client = MagicMock()
         settings = Mock()
         result_link = Mock()
@@ -66,10 +68,11 @@ class DownloaderTests(unittest.TestCase):
             d.run()
         self.assertTrue("link has expired" in context.exception.message)
 
-        mock_time.assert_called_once()
+        mock_time.time.assert_called_once()
 
-    @patch("time.time", return_value=1000)
+    @patch("databricks.sql.cloudfetch.downloader.time")
     def test_run_link_past_expiry_buffer(self, mock_time):
+        mock_time.time.return_value = 1000
         mock_http_client = MagicMock()
         settings = Mock(link_expiry_buffer_secs=5)
         result_link = Mock()
@@ -85,11 +88,15 @@ class DownloaderTests(unittest.TestCase):
             http_client=mock_http_client,
         )
 
+        # Unrelated logging can occur while this test runs (e.g. when cyclic
+        # GC closes a session). Its timestamp must not count as a download clock call.
+        with self.assertLogs("databricks.sql.session", level="INFO"):
+            logging.getLogger("databricks.sql.session").info("Closing session")
         with self.assertRaises(Error) as context:
             d.run()
         self.assertTrue("link has expired" in context.exception.message)
 
-        mock_time.assert_called_once()
+        mock_time.time.assert_called_once()
 
     @patch("time.time", return_value=1000)
     def test_run_get_response_not_ok(self, mock_time):
@@ -131,7 +138,7 @@ class DownloaderTests(unittest.TestCase):
         self._setup_mock_http_response(mock_http_client, status=200, data=file_bytes)
 
         # Patch the log metrics method to avoid division by zero
-        with patch.object(downloader.ResultSetDownloadHandler, '_log_download_metrics'):
+        with patch.object(downloader.ResultSetDownloadHandler, "_log_download_metrics"):
             d = downloader.ResultSetDownloadHandler(
                 settings,
                 result_link,
@@ -160,11 +167,16 @@ class DownloaderTests(unittest.TestCase):
         result_link.fileLink = "https://s3.amazonaws.com/bucket/file.arrow?token=xyz789"
 
         # Setup mock HTTP response using helper method
-        self._setup_mock_http_response(mock_http_client, status=200, data=compressed_bytes)
+        self._setup_mock_http_response(
+            mock_http_client, status=200, data=compressed_bytes
+        )
 
         # Mock the decompression method and log metrics to avoid issues
-        with patch.object(downloader.ResultSetDownloadHandler, '_decompress_data', return_value=file_bytes), \
-             patch.object(downloader.ResultSetDownloadHandler, '_log_download_metrics'):
+        with patch.object(
+            downloader.ResultSetDownloadHandler,
+            "_decompress_data",
+            return_value=file_bytes,
+        ), patch.object(downloader.ResultSetDownloadHandler, "_log_download_metrics"):
             d = downloader.ResultSetDownloadHandler(
                 settings,
                 result_link,
