@@ -578,6 +578,15 @@ class KernelDatabricksClient(DatabricksClient):
             # than the credential needs to exist. The kernel now owns
             # the secret, so drop ours.
             self._auth_options.pop("oauth_client_secret", None)
+            # ``self._ssl_options`` is connector-owned (built in
+            # ``DatabricksSession`` from the raw connect kwargs) and outlives
+            # this method, so a retained ``tls_client_cert_key_password``
+            # would sit in ``vars(conn)`` / pickle / a debugger dump for the
+            # connection's lifetime. The kernel now owns the password (its
+            # failure or success — either way this open attempt is over), so
+            # drop ours too. Matches the ``oauth_client_secret`` scrub above.
+            if self._ssl_options is not None:
+                self._ssl_options.tls_client_cert_key_password = None
 
         # Use the kernel's real server-issued session id, not a
         # synthetic UUID. Matches what the native SEA backend does.
@@ -1276,8 +1285,12 @@ def _kernel_tls_kwargs(ssl_options: Optional[SSLOptions]) -> Dict[str, Any]:
         # The kernel decrypts an encrypted PKCS#8 key itself and ignores the
         # password for an unencrypted key, as OpenSSL does on Thrift. Like
         # Thrift, the password is ignored when no client cert is configured.
+        # An explicitly supplied empty password is still forwarded — only
+        # ``None`` means "no password": the kernel helper distinguishes
+        # ``Some("")`` from ``None`` (as Thrift's ``load_cert_chain`` does),
+        # and an encrypted PKCS#8 key may be encrypted with an empty password.
         password = ssl_options.tls_client_cert_key_password
-        if password:
+        if password is not None:
             if not _kernel_session_accepts_kwarg("tls_client_key_password"):
                 raise NotSupportedError(
                     "_tls_client_cert_key_password on use_kernel=True requires "
