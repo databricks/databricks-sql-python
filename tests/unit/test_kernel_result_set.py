@@ -24,10 +24,11 @@ class _FakeKernelHandle:
     ``ResultStream``. Emits a configured list of ``RecordBatch``es
     via ``fetch_next_batch`` and then returns ``None``."""
 
-    def __init__(self, schema: pa.Schema, batches):
+    def __init__(self, schema: pa.Schema, batches, is_volume_operation=False):
         self._schema = schema
         self._batches: Deque[pa.RecordBatch] = deque(batches)
         self.closed = False
+        self.is_volume_operation = is_volume_operation
 
     def arrow_schema(self) -> pa.Schema:
         return self._schema
@@ -243,3 +244,9 @@ def test_close_skips_kernel_call_when_connection_already_closed(int_schema):
     # …but local state is still terminal so __del__ is idempotent:
     assert rs.status == CommandState.CLOSED
     assert rs.has_been_closed_server_side is True
+
+
+def test_a_volume_result_returns_no_rows(int_schema):
+    batch = pa.record_batch([pa.array([1])], schema=int_schema)
+    rs = _make_rs(_FakeKernelHandle(int_schema, [batch], is_volume_operation=True))
+    assert rs.fetchall() == []
