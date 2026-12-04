@@ -152,9 +152,8 @@ environment. The backends differ for SOCKS proxies:
 
 > TLS options are assembled into a single `SSLOptions` object in `session.py`
 > and passed to **every** backend, so they are honored on both Thrift and
-> Kernel — with one exception: `_tls_client_cert_key_password` is **not**
-> supported on the kernel path (see below). Verification is **on by default**;
-> you must pass `_tls_no_verify=True` to disable it.
+> Kernel. Verification is **on by default**; you must pass `_tls_no_verify=True`
+> to disable it.
 
 | Option                          | Type  | Thrift | Kernel | Default Value | Note                                                                       |
 | ------------------------------- | ----- | :----: | :----: | ------------- | -------------------------------------------------------------------------- |
@@ -163,7 +162,7 @@ environment. The backends differ for SOCKS proxies:
 | `_tls_trusted_ca_file`          | `str` |   ✅   |   ✅   | `None`        | Path to a CA bundle. Defaults to the system trust store.                   |
 | `_tls_client_cert_file`         | `str` |   ✅   |   ✅   | `None`        | Client certificate for mutual TLS.                                         |
 | `_tls_client_cert_key_file`     | `str` |   ✅   |   ✅   | `None`        | Private key for the client certificate.                                    |
-| `_tls_client_cert_key_password` | `str` |   ✅   |   ❌   | `None`        | Password for an encrypted client-key file. On the kernel path this is rejected with `NotSupportedError` **only when mTLS is configured** (i.e. `_tls_client_cert_file` is also set); without mTLS it is ignored. The kernel has no surface for an encrypted client key today — pass an unencrypted PEM key, or use the Thrift backend. |
+| `_tls_client_cert_key_password` | `str` |   ✅   |   ✅   | `None`        | Password for an encrypted client-key file. Ignored without `_tls_client_cert_file`, and for an unencrypted key. On Kernel the key must be encrypted PKCS#8 (`BEGIN ENCRYPTED PRIVATE KEY`); convert a legacy `Proc-Type: 4,ENCRYPTED` key with `openssl pkcs8 -topk8 -v2 aes-256-cbc`. A wrong or missing password fails the connection before any request. Needs a databricks-sql-kernel wheel newer than 1.5.0; older wheels raise `NotSupportedError`. |
 
 ## Results & type rendering
 

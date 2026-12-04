@@ -565,10 +565,11 @@ class KernelDatabricksClient(DatabricksClient):
             # of scope. The kernel ``Session`` (if construction
             # succeeded) now owns its own copies. ``access_token``
             # (PAT), ``client_secret`` (M2M), and the mTLS client key
-            # bytes are all credential material.
+            # bytes and password are all credential material.
             auth_kwargs.pop("access_token", None)
             auth_kwargs.pop("client_secret", None)
             tls_kwargs.pop("tls_client_key", None)
+            tls_kwargs.pop("tls_client_key_password", None)
             # Also scrub the long-lived copy. ``self._auth_options``
             # outlives this method (it's set in ``__init__`` and the
             # connector object can live for the whole connection), so a
@@ -1228,6 +1229,8 @@ def _kernel_tls_kwargs(ssl_options: Optional[SSLOptions]) -> Dict[str, Any]:
     - ``tls_trusted_ca_file``       → ``tls_ca_cert`` (PEM bytes)
     - ``tls_client_cert_file`` (+ key file) → ``tls_client_cert`` /
       ``tls_client_key`` (PEM bytes) for mutual TLS.
+    - ``tls_client_cert_key_password`` (with a client cert) →
+      ``tls_client_key_password``.
 
     The connector's certificate files are read into bytes here because
     the kernel's pyo3 surface takes in-memory PEM, not paths.
@@ -1270,15 +1273,18 @@ def _kernel_tls_kwargs(ssl_options: Optional[SSLOptions]) -> Dict[str, Any]:
         kwargs["tls_client_key"] = _read_pem_bytes(
             key_file or cert_file, "tls_client_cert_key_file"
         )
-        # The kernel has no surface for an encrypted client key today.
-        # Reject loudly rather than hand the kernel a key it can't
-        # decrypt (which would fail with an opaque TLS parse error).
-        if ssl_options.tls_client_cert_key_password:
-            raise NotSupportedError(
-                "use_kernel=True does not support a password-protected mTLS "
-                "client key (tls_client_cert_key_password). Provide an "
-                "unencrypted PEM key, or use the Thrift backend (default)."
-            )
+        # The kernel decrypts an encrypted PKCS#8 key itself and ignores the
+        # password for an unencrypted key, as OpenSSL does on Thrift. Like
+        # Thrift, the password is ignored when no client cert is configured.
+        password = ssl_options.tls_client_cert_key_password
+        if password:
+            if not _kernel_session_accepts_kwarg("tls_client_key_password"):
+                raise NotSupportedError(
+                    "_tls_client_cert_key_password on use_kernel=True requires "
+                    "a databricks-sql-kernel wheel newer than 1.5.0 that accepts "
+                    "tls_client_key_password."
+                )
+            kwargs["tls_client_key_password"] = password
 
     return kwargs
 
