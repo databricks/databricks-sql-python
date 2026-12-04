@@ -191,8 +191,9 @@ def test_arraysize_not_forwarded_to_kernel():
     ``max_bytes=cursor.buffer_size_bytes`` into ``execute_command``, but
     the kernel backend must not forward either to the kernel statement:
     the kernel/SEA transport picks its own chunk size. The only
-    statement-level setters that may fire are ``set_sql`` and
-    ``set_row_limit`` (plus the internal canceller / execute)."""
+    statement-level setters that may fire are ``set_sql``,
+    ``set_row_limit`` and ``set_lz4_compression`` (plus the internal
+    canceller / execute)."""
     c = _make_kernel_client()
     cursor = _make_cursor(arraysize=1000, buffer_size_bytes=4096)
     stmt = _make_stmt()
@@ -200,12 +201,22 @@ def test_arraysize_not_forwarded_to_kernel():
     result_set = _run_execute(c, cursor, stmt)
 
     called_names = [name for name, _args, _kwargs in stmt.method_calls]
-    allowed = {"set_sql", "set_row_limit", "canceller", "execute"}
+    allowed = {
+        "set_sql",
+        "set_row_limit",
+        "set_lz4_compression",
+        "canceller",
+        "execute",
+    }
     unexpected = [n for n in called_names if n not in allowed]
     assert unexpected == [], (
         f"kernel statement received unexpected calls (arraysize or "
         f"buffer_size_bytes must not reach the kernel): {unexpected}"
     )
+    # Neither fetch-size value reaches the statement through any call.
+    for name, args, kwargs in stmt.method_calls:
+        values = list(args) + list(kwargs.values())
+        assert 1000 not in values and 4096 not in values, name
     # No setter may smuggle the fetch-size knobs in under another name —
     # row_limit stays None regardless of arraysize.
     stmt.set_row_limit.assert_called_once_with(None)
