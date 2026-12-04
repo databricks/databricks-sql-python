@@ -487,6 +487,19 @@ class TestKernelAuthProviderBypass:
         assert sess.feature_flags is None
         session_feature_flags.get_instance.assert_not_called()
 
+    def test_use_kernel_credentials_provider_builds_thrift_provider_chain(
+        self, session_feature_flags
+    ):
+        # A credentials_provider runs no OAuth flow, so the kernel path builds
+        # the same federation-wrapped chain as Thrift and hands it to the bridge.
+        provider = MagicMock()
+        sess, mock_get_provider = self._build_session(
+            credentials_provider=provider, access_token="dapi-xyz"
+        )
+        mock_get_provider.assert_called_once()
+        assert mock_get_provider.call_args.kwargs["credentials_provider"] is provider
+        assert sess.auth_provider is mock_get_provider.return_value
+
 
 class TestKernelTransportOptionsThreading:
     """The connector's retry and socket timeout kwargs must be forwarded
@@ -1006,6 +1019,37 @@ class TestReydenThriftFallback:
             assert mock_thrift.return_value.open_session.call_count == (
                 1 if route == "recovery" else 0
             )
+
+    @patch("%s.session.ThriftDatabricksClient" % PACKAGE)
+    def test_kernel_credentials_provider_keeps_python_http_client(self, mock_thrift):
+        # use_kernel=True WITH a credentials_provider: unlike a plain kernel
+        # connection, the connector still builds its own UnifiedHttpClient —
+        # the provider chain's token-federation exchange needs it, exactly
+        # as on Thrift (TokenFederationProvider raises on a missing client,
+        # so a regression here breaks federation at runtime). The client must
+        # flow to the session, the federation-wrapped chain and the kernel.
+        # The control case — use_kernel=True without a provider builds no
+        # client — is covered by test_kernel_http_client_lifecycle[explicit].
+        from databricks.sql.auth.token_federation import TokenFederationProvider
+
+        def provider():
+            return {"Authorization": "Bearer prov#1"}
+
+        with self._fake_kernel() as kernel, patch(
+            f"{self.PACKAGE}.client.UnifiedHttpClient"
+        ) as http_client:
+            conn = self._connect(use_kernel=True, credentials_provider=provider)
+            try:
+                assert conn.session.use_kernel is True
+                http_client.assert_called_once()
+                assert conn.http_client is http_client.return_value
+                assert conn.session.http_client is conn.http_client
+                assert kernel.call_args.kwargs["http_client"] is conn.http_client
+                # Same federation-wrapped chain as Thrift, carrying that client.
+                assert isinstance(conn.session.auth_provider, TokenFederationProvider)
+                assert conn.session.auth_provider.http_client is conn.http_client
+            finally:
+                conn.close()
 
     @pytest.mark.parametrize("failure_stage", ["backend", "open"])
     def test_explicit_kernel_failure_preserves_error_and_telemetry(self, failure_stage):

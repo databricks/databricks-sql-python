@@ -165,8 +165,16 @@ class Session:
         # provider when an ``access_token`` is present, and ``None``
         # otherwise (OAuth M2M/U2M resolve purely from the raw kwargs
         # the bridge reads). The Thrift / SEA backends are unchanged.
+        #
+        # A custom ``credentials_provider`` is the exception: it runs no
+        # OAuth flow, so the kernel gets the same provider chain Thrift
+        # builds (federation wrapper included) and calls it per request.
         self.use_kernel = kwargs.get("use_kernel", False)
-        if self.use_kernel:
+        if self.use_kernel and kwargs.get("credentials_provider"):
+            self.auth_provider = get_python_sql_connector_auth_provider(
+                server_hostname, http_client=self.http_client, **kwargs
+            )
+        elif self.use_kernel:
             access_token = kwargs.get("access_token")
             self.auth_provider = (
                 AccessTokenAuthProvider(access_token) if access_token else None
