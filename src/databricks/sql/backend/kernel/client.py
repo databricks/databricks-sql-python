@@ -22,9 +22,12 @@ Phase 1 gaps documented in the integration design:
 
 from __future__ import annotations
 
+import functools
 import inspect
 import logging
 import threading
+import urllib.parse
+import urllib.request
 import uuid
 from typing import (
     Any,
@@ -53,6 +56,7 @@ from databricks.sql.backend.types import (
     CommandState,
     SessionId,
 )
+from databricks.sql.common.http_utils import detect_proxy, negotiate_proxy_token
 from databricks.sql.exc import (
     InterfaceError,
     NotSupportedError,
@@ -238,6 +242,43 @@ def _kernel_geospatial_kwargs(value: bool) -> Dict[str, bool]:
     return {"enable_geospatial_support": value}
 
 
+def _kernel_proxy_kwargs(host: str, proxy_auth_method: Optional[str]) -> Dict[str, Any]:
+    """Build the kernel proxy kwargs for ``_proxy_auth_method="negotiate"``.
+
+    The proxy is discovered as on Thrift (``getproxies()`` + ``proxy_bypass``).
+    When a proxy applies, the kernel gets its URL, the ``NO_PROXY`` list and a
+    callable that creates a fresh token for ``HTTP@<proxy host>``. The kernel
+    calls it at session open and once more on a proxy 407, and fails closed if
+    it raises. No proxy, a bypassed host, unset and ``basic`` pass nothing, so
+    the kernel keeps its environment-proxy behavior.
+    """
+    if proxy_auth_method != "negotiate":
+        return {}
+    # A ``_connection_uri`` host is ``scheme://host[:port]``; look the proxy up by
+    # its scheme and bare hostname, as Thrift does.
+    target = urllib.parse.urlsplit(host if "://" in host else f"https://{host}")
+    proxy = detect_proxy(target.scheme, target.hostname)
+    if not proxy:
+        return {}
+    if not _kernel_session_accepts_kwarg("proxy_negotiate_token"):
+        raise NotSupportedError(
+            "_proxy_auth_method='negotiate' requires a newer databricks-sql-kernel "
+            "wheel that supports Negotiate proxy authentication."
+        )
+    parsed = urllib.parse.urlparse(proxy)
+    # Negotiate replaces Basic, so drop any user:password@ from the URL.
+    kwargs: Dict[str, Any] = {
+        "proxy_url": parsed._replace(netloc=parsed.netloc.rpartition("@")[2]).geturl(),
+        "proxy_negotiate_token": functools.partial(
+            negotiate_proxy_token, parsed.hostname
+        ),
+    }
+    bypass = urllib.request.getproxies().get("no")
+    if bypass:
+        kwargs["proxy_bypass_hosts"] = bypass
+    return kwargs
+
+
 def _validate_telemetry_flush_interval_ms(value: Any) -> None:
     # PyO3 would accept True as 1ms and report other bad values without
     # naming the option, so reject them before the kernel sees them.
@@ -365,6 +406,8 @@ class KernelDatabricksClient(DatabricksClient):
         # Kernel telemetry phase 7 adds binding/runtime identity and
         # telemetry config kwargs directly to ``databricks_sql_kernel.Session``.
         self._telemetry_options = kwargs.get("telemetry_options") or {}
+        # Only "negotiate" changes the kernel's proxy handling.
+        self._proxy_auth_method = kwargs.get("proxy_auth_method")
         _validate_telemetry_flush_interval_ms(
             self._telemetry_options.get("telemetry_flush_interval_ms")
         )
@@ -506,6 +549,9 @@ class KernelDatabricksClient(DatabricksClient):
                         "that accepts a connection port."
                     )
                 port_kwargs["port"] = self._port
+            proxy_kwargs = _kernel_proxy_kwargs(
+                self._server_hostname, self._proxy_auth_method
+            )
             max_connections_kwargs: Dict[str, Any] = {}
             if _kernel_session_accepts_kwarg("max_connections"):
                 max_connections_kwargs["max_connections"] = self._max_connections
@@ -557,6 +603,7 @@ class KernelDatabricksClient(DatabricksClient):
                 **port_kwargs,
                 **max_connections_kwargs,
                 **http_headers_kwargs,
+                **proxy_kwargs,
             )
         except Exception as exc:
             raise _wrap_kernel_exception("open_session", exc) from exc

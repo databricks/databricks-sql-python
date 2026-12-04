@@ -115,6 +115,17 @@ export HTTPS_PROXY="http://proxy.company.com:8080"
 python your_script.py
 ```
 
+**Kernel backend (`use_kernel=True`):** `negotiate` also works on the kernel
+backend, including Reyden connections that recover onto it. It needs the
+`requests-kerberos` package, which the `[kernel]` extra does not install. The
+proxy and `NO_PROXY` are discovered the same way as above, and a bypassed host
+connects directly. The macOS and Windows system bypass lists apply only to the
+workspace host; for other hosts, such as CloudFetch storage, the kernel honors
+only `NO_PROXY`. A token is created when the session opens and once more if
+the proxy answers 407, and it is sent only to the proxy. If no token can be
+created (no ticket, expired ticket, missing package), the connection fails
+before any request; it never falls back to Basic or a direct connection.
+
 ## Proxy Bypass
 
 The connector respects system proxy bypass rules. Requests to hosts listed in `NO_PROXY` or system bypass lists will connect directly, bypassing the proxy.
