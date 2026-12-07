@@ -102,6 +102,7 @@ from databricks.sql.exc import (
 @pytest.fixture(autouse=True)
 def reset_kernel_session_parameter_support(monkeypatch):
     monkeypatch.setattr(kernel_client, "_KERNEL_SESSION_PARAMETER_SUPPORT", None)
+    monkeypatch.setattr(kernel_client, "_FRACTIONAL_RETRY_SECS_SUPPORT", None)
 
 
 # ---------------------------------------------------------------------------
@@ -2915,12 +2916,17 @@ class TestKernelRetryKwargs:
                 "retry_stop_after_attempts_duration": 600.0,
             }
         )
+        # Whole-second values are narrowed to ints: published kernel
+        # bindings through 1.5.0 declare the delay/duration kwargs as
+        # whole-second integers, where a ``2.0`` float dies as TypeError.
         assert out == {
-            "retry_min_wait_secs": 2.0,
-            "retry_max_wait_secs": 90.0,
+            "retry_min_wait_secs": 2,
+            "retry_max_wait_secs": 90,
             "retry_max_attempts": 11,
-            "retry_overall_timeout_secs": 600.0,
+            "retry_overall_timeout_secs": 600,
         }
+        assert isinstance(out["retry_min_wait_secs"], int)
+        assert isinstance(out["retry_overall_timeout_secs"], int)
 
     def test_count_is_retries_after_first(self):
         # Measured Thrift semantics: a count of n allows at most n+1
@@ -2930,13 +2936,17 @@ class TestKernelRetryKwargs:
         assert out["retry_max_attempts"] == 3
 
     def test_float_seconds_keep_precision(self):
-        # The kernel takes fractional seconds; a 0.5s min delay must
-        # reach it as 0.5, not be rounded up to 1s.
+        # Fractional seconds keep their precision — a 0.5s min delay
+        # must reach the kernel as 0.5, not be rounded up to 1s.
         out = kernel_client._kernel_retry_kwargs(
             {"retry_delay_min": 0.5, "retry_delay_max": 30.0}
         )
         assert out["retry_min_wait_secs"] == 0.5
-        assert out["retry_max_wait_secs"] == 30.0
+        assert isinstance(out["retry_min_wait_secs"], float)
+        # An integral max is narrowed to int for the whole-second
+        # bindings through 1.5.0.
+        assert out["retry_max_wait_secs"] == 30
+        assert isinstance(out["retry_max_wait_secs"], int)
 
     def test_out_of_range_values_clamped_with_warning(self, caplog):
         # Same bounds and same warning message as the Thrift backend.
@@ -3022,6 +3032,50 @@ class TestKernelRetryKwargs:
         assert "retry_min_wait_secs" in out  # the rest still maps
 
 
+class TestFractionalRetrySecsSupport:
+    """``_kernel_session_accepts_fractional_retry_secs`` probes the
+    installed kernel ``Session`` with a fractional value: a binding that
+    takes whole seconds (1.5.0's ``u64``) raises ``TypeError`` at
+    argument conversion, while a fractional-capable binding gets past
+    conversion (e.g. to the missing-auth check)."""
+
+    def test_whole_second_binding_reports_unsupported(self, monkeypatch):
+        def whole_secs_session(**kw):
+            for v in kw.values():
+                if isinstance(v, float) and not v.is_integer():
+                    raise TypeError(
+                        "'float' object cannot be interpreted as an integer"
+                    )
+            raise ValueError("Session requires auth")  # past conversion
+
+        monkeypatch.setattr(kernel_client._kernel, "Session", whole_secs_session)
+        assert kernel_client._kernel_session_accepts_fractional_retry_secs() is False
+
+    def test_fractional_capable_binding_reports_supported(self, monkeypatch):
+        def float_session(**kw):
+            # The float passed conversion; fail later on the missing
+            # auth, exactly like the real 1.5.0+ constructor does.
+            raise ValueError("Session requires auth")
+
+        monkeypatch.setattr(kernel_client._kernel, "Session", float_session)
+        assert kernel_client._kernel_session_accepts_fractional_retry_secs() is True
+
+    def test_cache_follows_session_object(self, monkeypatch):
+        monkeypatch.setattr(
+            kernel_client._kernel,
+            "Session",
+            lambda **kw: (_ for _ in ()).throw(ValueError("Session requires auth")),
+        )
+        assert kernel_client._kernel_session_accepts_fractional_retry_secs() is True
+        monkeypatch.setattr(
+            kernel_client._kernel,
+            "Session",
+            lambda **kw: (_ for _ in ()).throw(TypeError("no floats")),
+        )
+        # A different Session object re-probes rather than reusing True.
+        assert kernel_client._kernel_session_accepts_fractional_retry_secs() is False
+
+
 class TestKernelRetryForwardingToSession:
     """``open_session`` threads the translated retry options through to
     the kernel ``Session`` constructor's ``retry_*`` kwargs."""
@@ -3072,12 +3126,14 @@ class TestKernelRetryForwardingToSession:
                 "retry_stop_after_attempts_duration": 600.0,
             },
         )
-        # AC-4: 0.5 reaches the kernel unrounded.
+        # AC-4: 0.5 reaches the kernel unrounded; whole-second values
+        # are narrowed to ints for the whole-second bindings through
+        # 1.5.0.
         assert captured["retry_min_wait_secs"] == 0.5
-        assert captured["retry_max_wait_secs"] == 90.0
+        assert captured["retry_max_wait_secs"] == 90
         # AC-5: count 10 means 10 retries after the first attempt.
         assert captured["retry_max_attempts"] == 11
-        assert captured["retry_overall_timeout_secs"] == 600.0
+        assert captured["retry_overall_timeout_secs"] == 600
 
     def test_defaults_reach_kernel_session(self, monkeypatch):
         # AC-5: an untuned kernel connection carries the Thrift defaults
@@ -3121,6 +3177,44 @@ class TestKernelRetryForwardingToSession:
             kernel_client.NotSupportedError, match="_retry_dangerous_codes"
         ):
             c.open_session(session_configuration=None, catalog=None, schema=None)
+
+    def test_fractional_seconds_fail_loudly_on_old_kernel(self, monkeypatch):
+        # A whole-second binding (1.5.0's u64 retry kwargs) must produce
+        # a clear NotSupportedError for a fractional value, not an
+        # opaque kernel TypeError at Session construction.
+        monkeypatch.setattr(
+            kernel_client,
+            "_kernel_session_accepts_fractional_retry_secs",
+            lambda: False,
+        )
+        c = kernel_client.KernelDatabricksClient(
+            server_hostname="example.cloud.databricks.com",
+            http_path="/sql/1.0/warehouses/abc",
+            auth_provider=AccessTokenAuthProvider("dapi-test"),
+            ssl_options=None,
+            retry_options={"retry_delay_min": 0.5},
+        )
+        with pytest.raises(
+            kernel_client.NotSupportedError, match="retry_min_wait_secs=0.5"
+        ):
+            c.open_session(session_configuration=None, catalog=None, schema=None)
+
+    def test_whole_second_values_pass_on_old_kernel(self, monkeypatch):
+        # Integral values are narrowed to ints, so a whole-second
+        # setting still works on a binding that only takes whole
+        # seconds — no capability error.
+        monkeypatch.setattr(
+            kernel_client,
+            "_kernel_session_accepts_fractional_retry_secs",
+            lambda: False,
+        )
+        captured = self._open_capturing(
+            monkeypatch,
+            {"retry_delay_min": 2.0, "retry_stop_after_attempts_duration": 600.0},
+        )
+        assert captured["retry_min_wait_secs"] == 2
+        assert isinstance(captured["retry_min_wait_secs"], int)
+        assert captured["retry_overall_timeout_secs"] == 600
 
 
 class TestKernelHttpHeadersForwarding:

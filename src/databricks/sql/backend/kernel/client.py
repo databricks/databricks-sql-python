@@ -34,6 +34,7 @@ from typing import (
     NamedTuple,
     Optional,
     Set,
+    Tuple,
     TYPE_CHECKING,
     Union,
 )
@@ -216,6 +217,52 @@ def _kernel_session_accepts_kwarg(name: str) -> bool:
                     )
                 _KERNEL_SESSION_PARAMETER_SUPPORT = support
     return support.accepts_kwargs or name in support.parameters
+
+
+# (Session object the result was probed against, supports fractional secs)
+_FRACTIONAL_RETRY_SECS_SUPPORT: Optional[Tuple[Any, bool]] = None
+_FRACTIONAL_RETRY_SECS_SUPPORT_LOCK = threading.Lock()
+
+
+def _kernel_session_accepts_fractional_retry_secs() -> bool:
+    """True iff the installed ``databricks_sql_kernel.Session`` accepts
+    fractional seconds for its ``retry_min_wait_secs`` /
+    ``retry_max_wait_secs`` / ``retry_overall_timeout_secs`` kwargs.
+
+    Published wheels through 1.5.0 declare these as whole-second
+    integers, where a fractional value fails at argument conversion with
+    ``TypeError`` — and PyO3 converts arguments *before* any constructor
+    logic runs (on 1.5.0 an ``int`` value passes conversion and reaches
+    the missing-auth check, while a ``float`` fails immediately). So the
+    capability is probed by constructing a throwaway no-auth ``Session``
+    with a fractional value: cheap, offline, and on a fractional-capable
+    wheel the probe fails later on the missing auth instead. The probe
+    result is cached per ``Session`` object so test doubles re-probe.
+    """
+    global _FRACTIONAL_RETRY_SECS_SUPPORT
+    session = _kernel.Session
+    support = _FRACTIONAL_RETRY_SECS_SUPPORT
+    if support is None or support[0] is not session:
+        with _FRACTIONAL_RETRY_SECS_SUPPORT_LOCK:
+            session = _kernel.Session
+            support = _FRACTIONAL_RETRY_SECS_SUPPORT
+            if support is None or support[0] is not session:
+                try:
+                    session(host="127.0.0.1", http_path="/", retry_min_wait_secs=0.5)
+                except TypeError:
+                    # Argument conversion rejected the float — the
+                    # binding takes whole seconds only.
+                    result = False
+                except Exception:
+                    # The float was accepted; this failure is later
+                    # (e.g. the missing-auth check) and unrelated.
+                    result = True
+                else:
+                    # The wheel accepted the float outright.
+                    result = True
+                support = (session, result)
+                _FRACTIONAL_RETRY_SECS_SUPPORT = support
+    return support[1]
 
 
 def _kernel_geospatial_kwargs(value: bool) -> Dict[str, bool]:
@@ -512,6 +559,28 @@ class KernelDatabricksClient(DatabricksClient):
                         f"{connector_name} requires a newer "
                         "databricks-sql-kernel wheel that accepts "
                         f"{retry_name}."
+                    )
+            # Published bindings through 1.5.0 declare the retry
+            # delay/duration kwargs as whole-second integers, so
+            # ``_kernel_retry_kwargs`` narrows integral values to ``int``.
+            # A genuinely fractional value on such a binding would die as
+            # an opaque kernel ``TypeError``; fail clearly instead.
+            for retry_name in (
+                "retry_min_wait_secs",
+                "retry_max_wait_secs",
+                "retry_overall_timeout_secs",
+            ):
+                value = retry_kwargs.get(retry_name)
+                if (
+                    isinstance(value, float)
+                    and not value.is_integer()
+                    and not _kernel_session_accepts_fractional_retry_secs()
+                ):
+                    raise NotSupportedError(
+                        f"{retry_name}={value} requires a newer "
+                        "databricks-sql-kernel wheel that accepts "
+                        "fractional-second retry values; whole-second "
+                        "values are supported on the installed wheel."
                     )
             telemetry_kwargs = _kernel_telemetry_kwargs(self._telemetry_options)
             geospatial_kwargs = _kernel_geospatial_kwargs(
@@ -1304,6 +1373,21 @@ def _kernel_tls_kwargs(ssl_options: Optional[SSLOptions]) -> Dict[str, Any]:
     return kwargs
 
 
+def _kernel_secs(value: Union[int, float]) -> Union[int, float]:
+    """Express a retry delay/duration in the kernel binding's units.
+
+    Published wheels through 1.5.0 declare the retry delay/duration
+    kwargs as whole-second integers, so an integral value (``1.0``) is
+    narrowed to ``int`` — the binding would reject the float as
+    ``TypeError``. Fractional values keep their ``float`` precision;
+    ``open_session`` fails clearly when the installed wheel cannot take
+    them. A fractional-capable binding accepts the narrowed ``int`` too.
+    """
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
 def _kernel_retry_kwargs(retry_options: Dict[str, Any]) -> Dict[str, Any]:
     """Translate the connector's ``_retry_*`` tuning into the kernel
     ``Session``'s ``retry_*`` kwargs.
@@ -1317,7 +1401,8 @@ def _kernel_retry_kwargs(retry_options: Dict[str, Any]) -> Dict[str, Any]:
     Mappings (connector → kernel):
 
     - ``retry_delay_min`` (float secs) → ``retry_min_wait_secs``
-      (float, unrounded — the kernel takes fractional seconds)
+      (integral values as ``int`` for the whole-second bindings through
+      1.5.0, fractional values as ``float`` — gated in ``open_session``)
     - ``retry_delay_max`` (float secs) → ``retry_max_wait_secs``
     - ``retry_stop_after_attempts_count`` (int; on Thrift this counts
       **retries after the first request**, i.e. ``n`` allows at most
@@ -1377,12 +1462,19 @@ def _kernel_retry_kwargs(retry_options: Dict[str, Any]) -> Dict[str, Any]:
 
     # The four tuned values are always sent so the kernel path carries
     # the Thrift defaults rather than the kernel's own.
-    kwargs["retry_min_wait_secs"] = bounded["retry_delay_min"]
-    kwargs["retry_max_wait_secs"] = bounded["retry_delay_max"]
+    # Published bindings through 1.5.0 declare the delay/duration kwargs
+    # as whole-second integers, so integral values are narrowed to
+    # ``int`` — a ``1.0`` float would die as ``TypeError`` there.
+    # Fractional values keep their ``float`` precision; ``open_session``
+    # fails clearly when the installed wheel cannot take them.
+    kwargs["retry_min_wait_secs"] = _kernel_secs(bounded["retry_delay_min"])
+    kwargs["retry_max_wait_secs"] = _kernel_secs(bounded["retry_delay_max"])
     # Thrift's count is retries after the first request (count 2 makes
     # at most 3 requests); the kernel binding takes total attempts.
     kwargs["retry_max_attempts"] = bounded["retry_stop_after_attempts_count"] + 1
-    kwargs["retry_overall_timeout_secs"] = bounded["retry_stop_after_attempts_duration"]
+    kwargs["retry_overall_timeout_secs"] = _kernel_secs(
+        bounded["retry_stop_after_attempts_duration"]
+    )
 
     dangerous_codes = retry_options.get("retry_dangerous_codes")
     if dangerous_codes:
