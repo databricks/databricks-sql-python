@@ -2892,7 +2892,7 @@ class TestKernelTlsKwargs:
         )
         assert out == {}
 
-    def _mtls_client(self, tmp_path):
+    def _mtls_client(self, tmp_path, http_client=None):
         from databricks.sql.types import SSLOptions
 
         cert = tmp_path / "client.crt"
@@ -2908,7 +2908,21 @@ class TestKernelTlsKwargs:
                 tls_client_cert_key_file=str(key),
                 tls_client_cert_key_password="hunter2",
             ),
+            http_client=http_client,
         )
+
+    @staticmethod
+    def _federated_http_client():
+        # Mimics what Connection builds for a kernel connection with a custom
+        # credentials_provider: a UnifiedHttpClient whose config keeps the
+        # ClientContext (and its separate SSLOptions copy) built in
+        # build_client_context from the same connect kwargs.
+        from databricks.sql.types import SSLOptions
+
+        client = MagicMock()
+        client.config = MagicMock()
+        client.config.ssl_options = SSLOptions(tls_client_cert_key_password="hunter2")
+        return client
 
     def test_open_session_forwards_then_scrubs_client_key_password(
         self, tmp_path, monkeypatch
@@ -2955,6 +2969,41 @@ class TestKernelTlsKwargs:
         with pytest.raises(Exception, match="kernel exploded"):
             client.open_session(session_configuration=None, catalog=None, schema=None)
         assert client._ssl_options.tls_client_cert_key_password is None
+
+    def test_open_session_scrubs_http_client_copy_of_client_key_password(
+        self, tmp_path, monkeypatch
+    ):
+        # A kernel connection with a custom credentials_provider keeps the
+        # connection's http_client (used for the provider's token-federation
+        # exchange). Its ClientContext carries a second SSLOptions copy from
+        # build_client_context; both copies must be scrubbed after the open.
+        monkeypatch.setattr(
+            kernel_client._kernel,
+            "Session",
+            MagicMock(return_value=MagicMock(session_id="sess-id")),
+        )
+        http_client = self._federated_http_client()
+        client = self._mtls_client(tmp_path, http_client=http_client)
+        client.open_session(session_configuration=None, catalog=None, schema=None)
+        assert client._ssl_options.tls_client_cert_key_password is None
+        assert http_client.config.ssl_options.tls_client_cert_key_password is None
+
+    def test_open_session_failure_scrubs_http_client_copy_of_client_key_password(
+        self, tmp_path, monkeypatch
+    ):
+        # The http_client copy is scrubbed on the failure path as well, like
+        # the connector's own copy above.
+        monkeypatch.setattr(
+            kernel_client._kernel,
+            "Session",
+            MagicMock(side_effect=RuntimeError("kernel exploded")),
+        )
+        http_client = self._federated_http_client()
+        client = self._mtls_client(tmp_path, http_client=http_client)
+        with pytest.raises(Exception, match="kernel exploded"):
+            client.open_session(session_configuration=None, catalog=None, schema=None)
+        assert client._ssl_options.tls_client_cert_key_password is None
+        assert http_client.config.ssl_options.tls_client_cert_key_password is None
 
     @pytest.mark.parametrize(
         "password", ["hunter2", ""], ids=["nonempty", "empty-string"]

@@ -324,12 +324,17 @@ class KernelDatabricksClient(DatabricksClient):
         # SPOG ``x-databricks-org-id``). ``port`` (the resolved ``_port``,
         # or ``None``) is forwarded as the kernel's ``port`` kwarg, which
         # the kernel applies to ``server_hostname``. ``http_client`` is
-        # accept-and-ignore — the kernel manages its own HTTP stack.
+        # not used for transport — the kernel manages its own HTTP
+        # stack — but it is retained (when the caller supplied one, i.e.
+        # a custom ``credentials_provider`` on the kernel path) solely so
+        # ``open_session`` can scrub the ``tls_client_cert_key_password``
+        # copy its ``ClientContext`` / ``SSLOptions`` keeps.
         self._server_hostname = server_hostname
         self._port: Any = kwargs.get("port")
         self._http_path = http_path
         self._auth_provider = auth_provider
         self._ssl_options = ssl_options
+        self._http_client = http_client
         # Caller / connector HTTP headers (list of (name, value) pairs).
         # Forwarded to the kernel Session in ``open_session``.
         self._http_headers = http_headers or []
@@ -587,6 +592,22 @@ class KernelDatabricksClient(DatabricksClient):
             # drop ours too. Matches the ``oauth_client_secret`` scrub above.
             if self._ssl_options is not None:
                 self._ssl_options.tls_client_cert_key_password = None
+            # The connection's ``http_client`` (present on the kernel path
+            # only for a custom ``credentials_provider``, which uses it for
+            # its token-federation exchange) keeps a second ``SSLOptions``
+            # copy built in ``Connection.__init__``'s ``build_client_context``.
+            # Its SSL context consumed the password at construction (the
+            # ``load_client_cert_chain`` call in ``UnifiedHttpClient.__init__``
+            # runs once), so the retained field is dead weight — drop it here
+            # too, so no copy outlives the open attempt. Scrubbed here (not in
+            # ``Connection``) because this is the one place that runs on both
+            # the success and failure paths and already clears the connector's
+            # own copy above.
+            if self._http_client is not None:
+                config = getattr(self._http_client, "config", None)
+                client_ssl_options = getattr(config, "ssl_options", None)
+                if client_ssl_options is not None:
+                    client_ssl_options.tls_client_cert_key_password = None
 
         # Use the kernel's real server-issued session id, not a
         # synthetic UUID. Matches what the native SEA backend does.
