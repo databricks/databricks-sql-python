@@ -44,3 +44,4 @@ this example the string `ExamplePartnerTag` will be added to the the user agent 
 - **`v3_retries_query_execute.py`** shows how to enable v3 retries in connector version 2.9.x including how to enable retries for non-default retry cases.
 - **`parameters.py`** shows how to use parameters in native and inline modes.
 - **`proxy_authentication.py`** demonstrates how to connect through proxy servers using different authentication methods including basic authentication and Kerberos/Negotiate authentication.
+- **`pandas_dataframe.py`** shows how to get a query result as a pandas DataFrame, either with `cursor.fetchall_arrow().to_pandas()` (requires PyArrow) or from the rows returned by `cursor.fetchall()` and the column names in `cursor.description`.
