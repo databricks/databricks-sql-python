@@ -162,7 +162,7 @@ environment. The backends differ for SOCKS proxies:
 | `_tls_trusted_ca_file`          | `str` |   ✅   |   ✅   | `None`        | Path to a CA bundle. Defaults to the system trust store.                   |
 | `_tls_client_cert_file`         | `str` |   ✅   |   ✅   | `None`        | Client certificate for mutual TLS.                                         |
 | `_tls_client_cert_key_file`     | `str` |   ✅   |   ✅   | `None`        | Private key for the client certificate.                                    |
-| `_tls_client_cert_key_password` | `str` |   ✅   |   ✅   | `None`        | Password for an encrypted client-key file. Ignored without `_tls_client_cert_file`, and for an unencrypted key. On Kernel the key must be encrypted PKCS#8 (`BEGIN ENCRYPTED PRIVATE KEY`); convert a legacy `Proc-Type: 4,ENCRYPTED` key with `openssl pkcs8 -topk8 -v2 aes-256-cbc`. A wrong or missing password fails the connection before any request. Needs a databricks-sql-kernel wheel newer than 1.5.0; older wheels raise `NotSupportedError`. |
+| `_tls_client_cert_key_password` | `str` |   ✅   |   ✅   | `None`        | Password for an encrypted client-key file. Ignored without `_tls_client_cert_file`, and for an unencrypted key. On Kernel the key must be encrypted PKCS#8 (`BEGIN ENCRYPTED PRIVATE KEY`); convert a legacy `Proc-Type: 4,ENCRYPTED` key with `openssl pkcs8 -topk8 -v2 aes-256-cbc`. A wrong or missing password fails the connection before any request. Needs a databricks-sql-kernel wheel newer than 1.5.0; older wheels raise `NotSupportedError` for a non-empty password and ignore an empty one. |
 
 ## Results & type rendering
 

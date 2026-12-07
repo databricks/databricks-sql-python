@@ -1311,15 +1311,21 @@ def _kernel_tls_kwargs(ssl_options: Optional[SSLOptions]) -> Dict[str, Any]:
         # ``None`` means "no password": the kernel helper distinguishes
         # ``Some("")`` from ``None`` (as Thrift's ``load_cert_chain`` does),
         # and an encrypted PKCS#8 key may be encrypted with an empty password.
+        # A wheel without the kwarg (1.5.0) cannot decrypt any key, so an
+        # empty password is dropped there: it changes nothing for an
+        # unencrypted key, and an encrypted key fails at Session
+        # construction as it does with no password. Only a non-empty one
+        # needs the newer wheel.
         password = ssl_options.tls_client_cert_key_password
         if password is not None:
-            if not _kernel_session_accepts_kwarg("tls_client_key_password"):
+            if _kernel_session_accepts_kwarg("tls_client_key_password"):
+                kwargs["tls_client_key_password"] = password
+            elif password:
                 raise NotSupportedError(
                     "_tls_client_cert_key_password on use_kernel=True requires "
                     "a databricks-sql-kernel wheel newer than 1.5.0 that accepts "
                     "tls_client_key_password."
                 )
-            kwargs["tls_client_key_password"] = password
 
     return kwargs
 
