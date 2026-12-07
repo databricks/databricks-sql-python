@@ -193,6 +193,15 @@ environment. The backends differ for SOCKS proxies:
 | `fetch_autocommit_from_server`| `bool`                            |   ✅   |   ✅   | `False`       | Query the server (`SET AUTOCOMMIT`) for autocommit state instead of returning the cached value.                           |
 | `staging_allowed_local_path`  | `str` \| `List[str]`              |   ✅   |   ❌   | `None`        | Local path(s) permitted for Unity Catalog Volume `PUT`/`GET`. **Thrift-only** — the kernel has no Volume API yet.          |
 
+The connection's `catalog` and `schema` set the initial namespace for unqualified
+SQL table names. They do not automatically filter metadata calls (`catalogs()`,
+`schemas()`, `tables()`, or `columns()`). To filter tables using the same `catalog`
+and `schema` values passed to `connect()`:
+
+```python
+cursor.tables(catalog_name=catalog, schema_name=schema)
+```
+
 ## Telemetry
 
 Thrift telemetry is owned by the Python driver and normally gated by the
