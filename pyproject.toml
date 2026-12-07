@@ -53,7 +53,10 @@ requests = "^2.18.1"
 oauthlib = ">=3.1.0,<5.0.0"
 openpyxl = "^3.0.10"
 urllib3 = ">=1.26"
-python-dateutil = "^2.8.0"
+python-dateutil = [
+    { version = "<=2.9.0.post0", python = "<3.11" },
+    { version = ">=2.9.0.post0", python = ">=3.11" }
+]
 pyarrow = [
     { version = ">=14.0.1", python = ">=3.10,<3.13", optional=true },
     { version = ">=18.0.0", python = ">=3.13,<3.14", optional=true },
@@ -141,7 +144,7 @@ omit = [
     "*/tests/*",
     "*/test_*",
     "*/__pycache__/*",
-    "*/thrift_api/*",  
+    "*/thrift_api/*",
 ]
 
 [tool.coverage.report]
