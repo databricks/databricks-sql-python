@@ -324,12 +324,17 @@ class KernelDatabricksClient(DatabricksClient):
         # SPOG ``x-databricks-org-id``). ``port`` (the resolved ``_port``,
         # or ``None``) is forwarded as the kernel's ``port`` kwarg, which
         # the kernel applies to ``server_hostname``. ``http_client`` is
-        # accept-and-ignore — the kernel manages its own HTTP stack.
+        # not used for transport — the kernel manages its own HTTP
+        # stack — but it is retained (when the caller supplied one, i.e.
+        # a custom ``credentials_provider`` on the kernel path) solely so
+        # ``open_session`` can scrub the ``tls_client_cert_key_password``
+        # copy its ``ClientContext`` / ``SSLOptions`` keeps.
         self._server_hostname = server_hostname
         self._port: Any = kwargs.get("port")
         self._http_path = http_path
         self._auth_provider = auth_provider
         self._ssl_options = ssl_options
+        self._http_client = http_client
         # Caller / connector HTTP headers (list of (name, value) pairs).
         # Forwarded to the kernel Session in ``open_session``.
         self._http_headers = http_headers or []
@@ -565,10 +570,11 @@ class KernelDatabricksClient(DatabricksClient):
             # of scope. The kernel ``Session`` (if construction
             # succeeded) now owns its own copies. ``access_token``
             # (PAT), ``client_secret`` (M2M), and the mTLS client key
-            # bytes are all credential material.
+            # bytes and password are all credential material.
             auth_kwargs.pop("access_token", None)
             auth_kwargs.pop("client_secret", None)
             tls_kwargs.pop("tls_client_key", None)
+            tls_kwargs.pop("tls_client_key_password", None)
             # Also scrub the long-lived copy. ``self._auth_options``
             # outlives this method (it's set in ``__init__`` and the
             # connector object can live for the whole connection), so a
@@ -577,6 +583,31 @@ class KernelDatabricksClient(DatabricksClient):
             # than the credential needs to exist. The kernel now owns
             # the secret, so drop ours.
             self._auth_options.pop("oauth_client_secret", None)
+            # ``self._ssl_options`` is connector-owned (built in
+            # ``DatabricksSession`` from the raw connect kwargs) and outlives
+            # this method, so a retained ``tls_client_cert_key_password``
+            # would sit in ``vars(conn)`` / pickle / a debugger dump for the
+            # connection's lifetime. The kernel now owns the password (its
+            # failure or success — either way this open attempt is over), so
+            # drop ours too. Matches the ``oauth_client_secret`` scrub above.
+            if self._ssl_options is not None:
+                self._ssl_options.tls_client_cert_key_password = None
+            # The connection's ``http_client`` (present on the kernel path
+            # only for a custom ``credentials_provider``, which uses it for
+            # its token-federation exchange) keeps a second ``SSLOptions``
+            # copy built in ``Connection.__init__``'s ``build_client_context``.
+            # Its SSL context consumed the password at construction (the
+            # ``load_client_cert_chain`` call in ``UnifiedHttpClient.__init__``
+            # runs once), so the retained field is dead weight — drop it here
+            # too, so no copy outlives the open attempt. Scrubbed here (not in
+            # ``Connection``) because this is the one place that runs on both
+            # the success and failure paths and already clears the connector's
+            # own copy above.
+            if self._http_client is not None:
+                config = getattr(self._http_client, "config", None)
+                client_ssl_options = getattr(config, "ssl_options", None)
+                if client_ssl_options is not None:
+                    client_ssl_options.tls_client_cert_key_password = None
 
         # Use the kernel's real server-issued session id, not a
         # synthetic UUID. Matches what the native SEA backend does.
@@ -1229,6 +1260,8 @@ def _kernel_tls_kwargs(ssl_options: Optional[SSLOptions]) -> Dict[str, Any]:
     - ``tls_trusted_ca_file``       → ``tls_ca_cert`` (PEM bytes)
     - ``tls_client_cert_file`` (+ key file) → ``tls_client_cert`` /
       ``tls_client_key`` (PEM bytes) for mutual TLS.
+    - ``tls_client_cert_key_password`` (with a client cert) →
+      ``tls_client_key_password``.
 
     The connector's certificate files are read into bytes here because
     the kernel's pyo3 surface takes in-memory PEM, not paths.
@@ -1271,15 +1304,28 @@ def _kernel_tls_kwargs(ssl_options: Optional[SSLOptions]) -> Dict[str, Any]:
         kwargs["tls_client_key"] = _read_pem_bytes(
             key_file or cert_file, "tls_client_cert_key_file"
         )
-        # The kernel has no surface for an encrypted client key today.
-        # Reject loudly rather than hand the kernel a key it can't
-        # decrypt (which would fail with an opaque TLS parse error).
-        if ssl_options.tls_client_cert_key_password:
-            raise NotSupportedError(
-                "use_kernel=True does not support a password-protected mTLS "
-                "client key (tls_client_cert_key_password). Provide an "
-                "unencrypted PEM key, or use the Thrift backend (default)."
-            )
+        # The kernel decrypts an encrypted PKCS#8 key itself and ignores the
+        # password for an unencrypted key, as OpenSSL does on Thrift. Like
+        # Thrift, the password is ignored when no client cert is configured.
+        # An explicitly supplied empty password is still forwarded — only
+        # ``None`` means "no password": the kernel helper distinguishes
+        # ``Some("")`` from ``None`` (as Thrift's ``load_cert_chain`` does),
+        # and an encrypted PKCS#8 key may be encrypted with an empty password.
+        # A wheel without the kwarg (1.5.0) cannot decrypt any key, so an
+        # empty password is dropped there: it changes nothing for an
+        # unencrypted key, and an encrypted key fails at Session
+        # construction as it does with no password. Only a non-empty one
+        # needs the newer wheel.
+        password = ssl_options.tls_client_cert_key_password
+        if password is not None:
+            if _kernel_session_accepts_kwarg("tls_client_key_password"):
+                kwargs["tls_client_key_password"] = password
+            elif password:
+                raise NotSupportedError(
+                    "_tls_client_cert_key_password on use_kernel=True requires "
+                    "a databricks-sql-kernel wheel newer than 1.5.0 that accepts "
+                    "tls_client_key_password."
+                )
 
     return kwargs
 

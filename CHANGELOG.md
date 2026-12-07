@@ -1,6 +1,7 @@
 # Release History
 
 # Unreleased
+- Support `_tls_client_cert_key_password` on kernel connections (`use_kernel=True`) for an encrypted PKCS#8 client key, as Thrift does. Requires a databricks-sql-kernel release newer than 1.5.0.
 - Honor `enable_query_result_lz4_compression` on kernel connections (`use_kernel=True`).
 - Support `credentials_provider` on kernel connections (`use_kernel=True`), with the same header refresh and token federation as Thrift.
 - Honor `_port` and `_connection_uri` on kernel connections (`use_kernel=True`), as Thrift does. Requires a databricks-sql-kernel release that includes databricks/databricks-sql-kernel#505.

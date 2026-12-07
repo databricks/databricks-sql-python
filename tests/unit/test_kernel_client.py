@@ -2780,16 +2780,326 @@ class TestKernelTlsKwargs:
         assert str(failing_path) in message
         assert ("is empty" in message) is empty
 
-    def test_encrypted_client_key_rejected(self, tmp_path):
+    @staticmethod
+    def _session_with_key_password(
+        host,
+        http_path,
+        *,
+        tls_client_cert=None,
+        tls_client_key=None,
+        tls_client_key_password=None,
+    ):
+        raise AssertionError("must not construct a session")
+
+    @staticmethod
+    def _session_without_key_password(
+        host, http_path, *, tls_client_cert=None, tls_client_key=None
+    ):
+        raise AssertionError("must not construct a session")
+
+    def test_client_key_password_forwarded_with_cert_and_key(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            kernel_client._kernel, "Session", self._session_with_key_password
+        )
         cert = tmp_path / "client.crt"
-        cert.write_bytes(b"CERT")
-        with pytest.raises(NotSupportedError, match="password-protected"):
-            kernel_client._kernel_tls_kwargs(
-                self._ssl_options(
-                    tls_client_cert_file=str(cert),
-                    tls_client_cert_key_password="hunter2",
-                )
+        key = tmp_path / "client.key"
+        cert.write_bytes(b"CERTBYTES")
+        key.write_bytes(b"ENCRYPTEDKEYBYTES")
+        out = kernel_client._kernel_tls_kwargs(
+            self._ssl_options(
+                tls_client_cert_file=str(cert),
+                tls_client_cert_key_file=str(key),
+                tls_client_cert_key_password="hunter2",
             )
+        )
+        assert out == {
+            "tls_client_cert": b"CERTBYTES",
+            "tls_client_key": b"ENCRYPTEDKEYBYTES",
+            "tls_client_key_password": "hunter2",
+        }
+
+    def test_client_key_password_empty_string_forwarded(self, tmp_path, monkeypatch):
+        # An explicitly supplied empty password is meaningful (an encrypted
+        # PKCS#8 key may use one); only ``None`` means "no password". The
+        # kernel helper distinguishes Some("") from None.
+        monkeypatch.setattr(
+            kernel_client._kernel, "Session", self._session_with_key_password
+        )
+        cert = tmp_path / "client.crt"
+        key = tmp_path / "client.key"
+        cert.write_bytes(b"CERTBYTES")
+        key.write_bytes(b"ENCRYPTEDKEYBYTES")
+        out = kernel_client._kernel_tls_kwargs(
+            self._ssl_options(
+                tls_client_cert_file=str(cert),
+                tls_client_cert_key_file=str(key),
+                tls_client_cert_key_password="",
+            )
+        )
+        assert out == {
+            "tls_client_cert": b"CERTBYTES",
+            "tls_client_key": b"ENCRYPTEDKEYBYTES",
+            "tls_client_key_password": "",
+        }
+
+    def test_client_key_password_omitted_when_unset(self, tmp_path, monkeypatch):
+        # Combined cert+key file (no separate key file), no password.
+        monkeypatch.setattr(
+            kernel_client._kernel, "Session", self._session_with_key_password
+        )
+        cert = tmp_path / "client.crt"
+        cert.write_bytes(b"COMBINED")
+        out = kernel_client._kernel_tls_kwargs(
+            self._ssl_options(tls_client_cert_file=str(cert))
+        )
+        assert out == {"tls_client_cert": b"COMBINED", "tls_client_key": b"COMBINED"}
+
+    def test_client_key_password_forwarded_for_combined_cert_key_file(
+        self, tmp_path, monkeypatch
+    ):
+        # A combined cert + encrypted-key file (key file unset) passes the
+        # same file as both cert and key, as Thrift's
+        # load_cert_chain(certfile, None, password) allows — the password
+        # must still reach the kernel for it to decrypt the embedded key
+        # (the kernel helper locates the key block inside the combined file).
+        monkeypatch.setattr(
+            kernel_client._kernel, "Session", self._session_with_key_password
+        )
+        combined = tmp_path / "combined.pem"
+        combined.write_bytes(b"CERTBYTES-ENCRYPTEDKEYBYTES")
+        out = kernel_client._kernel_tls_kwargs(
+            self._ssl_options(
+                tls_client_cert_file=str(combined),
+                tls_client_cert_key_password="hunter2",
+            )
+        )
+        assert out == {
+            "tls_client_cert": b"CERTBYTES-ENCRYPTEDKEYBYTES",
+            "tls_client_key": b"CERTBYTES-ENCRYPTEDKEYBYTES",
+            "tls_client_key_password": "hunter2",
+        }
+
+    @pytest.mark.parametrize("password", ["", None], ids=["empty-string", "unset"])
+    def test_client_key_password_empty_or_unset_dropped_on_old_kernel(
+        self, tmp_path, monkeypatch, password
+    ):
+        # A wheel without the kwarg (1.5.0) cannot decrypt any key, so an
+        # empty password changes nothing there: it is dropped rather than
+        # rejected, as before the kwarg existed, and the key still reaches
+        # the kernel.
+        monkeypatch.setattr(
+            kernel_client._kernel, "Session", self._session_without_key_password
+        )
+        cert = tmp_path / "client.crt"
+        key = tmp_path / "client.key"
+        cert.write_bytes(b"CERTBYTES")
+        key.write_bytes(b"KEYBYTES")
+        out = kernel_client._kernel_tls_kwargs(
+            self._ssl_options(
+                tls_client_cert_file=str(cert),
+                tls_client_cert_key_file=str(key),
+                tls_client_cert_key_password=password,
+            )
+        )
+        assert out == {"tls_client_cert": b"CERTBYTES", "tls_client_key": b"KEYBYTES"}
+
+    def test_client_key_password_ignored_without_client_cert(self, monkeypatch):
+        # Thrift ignores the password without a client cert; so does the kernel
+        # path, even on a wheel that lacks the kwarg.
+        monkeypatch.setattr(
+            kernel_client._kernel, "Session", self._session_without_key_password
+        )
+        out = kernel_client._kernel_tls_kwargs(
+            self._ssl_options(tls_client_cert_key_password="hunter2")
+        )
+        assert out == {}
+
+    def _mtls_client(self, tmp_path, http_client=None):
+        from databricks.sql.types import SSLOptions
+
+        cert = tmp_path / "client.crt"
+        key = tmp_path / "client.key"
+        cert.write_bytes(b"CERT")
+        key.write_bytes(b"KEY")
+        return kernel_client.KernelDatabricksClient(
+            server_hostname="example.cloud.databricks.com",
+            http_path="/sql/1.0/warehouses/abc",
+            auth_provider=AccessTokenAuthProvider("dapi-test"),
+            ssl_options=SSLOptions(
+                tls_client_cert_file=str(cert),
+                tls_client_cert_key_file=str(key),
+                tls_client_cert_key_password="hunter2",
+            ),
+            http_client=http_client,
+        )
+
+    @staticmethod
+    def _federated_http_client():
+        # Mimics what Connection builds for a kernel connection with a custom
+        # credentials_provider: a UnifiedHttpClient whose config keeps the
+        # ClientContext (and its separate SSLOptions copy) built in
+        # build_client_context from the same connect kwargs.
+        from databricks.sql.types import SSLOptions
+
+        client = MagicMock()
+        client.config = MagicMock()
+        client.config.ssl_options = SSLOptions(tls_client_cert_key_password="hunter2")
+        return client
+
+    def test_open_session_forwards_then_scrubs_client_key_password(
+        self, tmp_path, monkeypatch
+    ):
+        captured = {}
+        built = []
+
+        def fake_session(**kw):
+            captured.update(kw)
+            return MagicMock(session_id="sess-id")
+
+        real_tls_kwargs = kernel_client._kernel_tls_kwargs
+
+        def spy_tls_kwargs(ssl_options):
+            built.append(real_tls_kwargs(ssl_options))
+            return built[-1]
+
+        monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+        monkeypatch.setattr(kernel_client, "_kernel_tls_kwargs", spy_tls_kwargs)
+        client = self._mtls_client(tmp_path)
+        client.open_session(session_configuration=None, catalog=None, schema=None)
+
+        assert captured["tls_client_cert"] == b"CERT"
+        assert captured["tls_client_key"] == b"KEY"
+        assert captured["tls_client_key_password"] == "hunter2"
+        # The connector's own copies of the key bytes and password are dropped.
+        assert "tls_client_key" not in built[0]
+        assert "tls_client_key_password" not in built[0]
+        # The long-lived SSLOptions the client retains is scrubbed too — not
+        # just the transient tls_kwargs dict.
+        assert client._ssl_options.tls_client_cert_key_password is None
+
+    def test_open_session_failure_still_scrubs_client_key_password(
+        self, tmp_path, monkeypatch
+    ):
+        # The scrub must fire on the failure path as well: a failed open
+        # attempt leaves the password nowhere on the connector.
+        monkeypatch.setattr(
+            kernel_client._kernel,
+            "Session",
+            MagicMock(side_effect=RuntimeError("kernel exploded")),
+        )
+        client = self._mtls_client(tmp_path)
+        with pytest.raises(Exception, match="kernel exploded"):
+            client.open_session(session_configuration=None, catalog=None, schema=None)
+        assert client._ssl_options.tls_client_cert_key_password is None
+
+    def test_open_session_scrubs_http_client_copy_of_client_key_password(
+        self, tmp_path, monkeypatch
+    ):
+        # A kernel connection with a custom credentials_provider keeps the
+        # connection's http_client (used for the provider's token-federation
+        # exchange). Its ClientContext carries a second SSLOptions copy from
+        # build_client_context; both copies must be scrubbed after the open.
+        monkeypatch.setattr(
+            kernel_client._kernel,
+            "Session",
+            MagicMock(return_value=MagicMock(session_id="sess-id")),
+        )
+        http_client = self._federated_http_client()
+        client = self._mtls_client(tmp_path, http_client=http_client)
+        client.open_session(session_configuration=None, catalog=None, schema=None)
+        assert client._ssl_options.tls_client_cert_key_password is None
+        assert http_client.config.ssl_options.tls_client_cert_key_password is None
+
+    def test_open_session_failure_scrubs_http_client_copy_of_client_key_password(
+        self, tmp_path, monkeypatch
+    ):
+        # The http_client copy is scrubbed on the failure path as well, like
+        # the connector's own copy above.
+        monkeypatch.setattr(
+            kernel_client._kernel,
+            "Session",
+            MagicMock(side_effect=RuntimeError("kernel exploded")),
+        )
+        http_client = self._federated_http_client()
+        client = self._mtls_client(tmp_path, http_client=http_client)
+        with pytest.raises(Exception, match="kernel exploded"):
+            client.open_session(session_configuration=None, catalog=None, schema=None)
+        assert client._ssl_options.tls_client_cert_key_password is None
+        assert http_client.config.ssl_options.tls_client_cert_key_password is None
+
+    def test_open_session_client_key_password_on_old_kernel_raises_not_supported(
+        self, tmp_path, monkeypatch
+    ):
+        # A wheel whose fixed Session signature lacks the kwarg would raise a raw
+        # TypeError; the connector names the kernel version instead.
+        monkeypatch.setattr(
+            kernel_client._kernel, "Session", self._session_without_key_password
+        )
+        cert = tmp_path / "client.crt"
+        key = tmp_path / "client.key"
+        cert.write_bytes(b"CERT")
+        key.write_bytes(b"KEY")
+        from databricks.sql.types import SSLOptions
+
+        client = kernel_client.KernelDatabricksClient(
+            server_hostname="example.cloud.databricks.com",
+            http_path="/sql/1.0/warehouses/abc",
+            auth_provider=AccessTokenAuthProvider("dapi-test"),
+            ssl_options=SSLOptions(
+                tls_client_cert_file=str(cert),
+                tls_client_cert_key_file=str(key),
+                tls_client_cert_key_password="hunter2",
+            ),
+        )
+        with pytest.raises(NotSupportedError, match="newer than 1.5.0") as exc_info:
+            client.open_session(session_configuration=None, catalog=None, schema=None)
+        assert "tls_client_key_password" in str(exc_info.value)
+        # A nonempty password must not leak into the error text.
+        assert "hunter2" not in str(exc_info.value)
+        # Even the failed open scrubs the retained password.
+        assert client._ssl_options.tls_client_cert_key_password is None
+
+    def test_open_session_empty_client_key_password_on_old_kernel_connects(
+        self, tmp_path, monkeypatch
+    ):
+        # A config that always fills the password field ("" for an
+        # unencrypted key) keeps connecting on a wheel without the kwarg:
+        # the empty password is dropped, the cert and key still go through.
+        captured = {}
+
+        def fake_session(**kw):
+            captured.update(kw)
+            return MagicMock(session_id="sess-id")
+
+        monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+        monkeypatch.setattr(
+            kernel_client,
+            "_kernel_session_accepts_kwarg",
+            lambda name: name != "tls_client_key_password",
+        )
+        cert = tmp_path / "client.crt"
+        key = tmp_path / "client.key"
+        cert.write_bytes(b"CERT")
+        key.write_bytes(b"KEY")
+        from databricks.sql.types import SSLOptions
+
+        client = kernel_client.KernelDatabricksClient(
+            server_hostname="example.cloud.databricks.com",
+            http_path="/sql/1.0/warehouses/abc",
+            auth_provider=AccessTokenAuthProvider("dapi-test"),
+            ssl_options=SSLOptions(
+                tls_client_cert_file=str(cert),
+                tls_client_cert_key_file=str(key),
+                tls_client_cert_key_password="",
+            ),
+        )
+        client.open_session(session_configuration=None, catalog=None, schema=None)
+        assert captured["tls_client_cert"] == b"CERT"
+        assert captured["tls_client_key"] == b"KEY"
+        assert "tls_client_key_password" not in captured
+        assert client._ssl_options.tls_client_cert_key_password is None
 
     def test_missing_ca_file_raises_programming_error(self):
         with pytest.raises(ProgrammingError, match="tls_trusted_ca_file"):
