@@ -1793,6 +1793,8 @@ class Cursor:
         """
         Get all available catalogs.
 
+        The connection's catalog and schema do not filter this result.
+
         :returns self
         """
         self._check_not_closed()
@@ -1811,6 +1813,9 @@ class Cursor:
     ) -> "Cursor":
         """
         Get schemas corresponding to the catalog_name and schema_name.
+
+        The connection's catalog and schema do not automatically filter this result;
+        pass catalog_name and schema_name explicitly to filter it.
 
         Names can contain % wildcards.
         :returns self
@@ -1837,6 +1842,9 @@ class Cursor:
     ) -> "Cursor":
         """
         Get tables corresponding to the catalog_name, schema_name and table_name.
+
+        The connection's catalog and schema do not automatically filter this result;
+        pass catalog_name and schema_name explicitly to filter it.
 
         Names can contain % wildcards.
         :returns self
@@ -1866,6 +1874,9 @@ class Cursor:
     ) -> "Cursor":
         """
         Get columns corresponding to the catalog_name, schema_name, table_name and column_name.
+
+        The connection's catalog and schema do not automatically filter this result;
+        pass catalog_name and schema_name explicitly to filter it.
 
         Names can contain % wildcards.
 
