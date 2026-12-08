@@ -202,6 +202,11 @@ and `schema` values passed to `connect()`:
 cursor.tables(catalog_name=catalog, schema_name=schema)
 ```
 
+These arguments are patterns: `_` matches any single character and `%` matches any
+sequence, so `schema_name="sales_2024"` also matches `salesX2024`. For an exact
+match, escape underscores as `\_`. For the catalog, `escape_catalog_name=True` on
+`connect()` does this for you (see the table above).
+
 ## Telemetry
 
 Thrift telemetry is owned by the Python driver and normally gated by the
