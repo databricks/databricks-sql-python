@@ -54,6 +54,8 @@ import logging
 
 BIT_MASKS = [1, 2, 4, 8, 16, 32, 64, 128]
 DEFAULT_ERROR_CONTEXT = "Unknown error"
+AUTH_FAILURE_HTTP_CODES = (401, 403)
+MAX_AUTH_ERROR_DETAIL_CHARS = 300
 
 logger = logging.getLogger(__name__)
 
@@ -514,9 +516,13 @@ class NoRetryReason(Enum):
 
 class RequestErrorInfo(
     namedtuple(
-        "RequestErrorInfo_", "error error_message retry_delay http_code method request"
+        "RequestErrorInfo_",
+        "error error_message retry_delay http_code method request auth_http_code",
+        defaults=(None,),
     )
 ):
+    # auth_http_code: 401 or 403 if this request got that response, else None.
+    # http_code can be left over from an earlier request, so it is not used for the wording.
     @property
     def request_session_id(self):
         if hasattr(self.request, "sessionHandle"):
@@ -557,7 +563,25 @@ class RequestErrorInfo(
     def user_friendly_error_message(self, no_retry_reason, attempt, elapsed):
         # This should be kept at the level that is appropriate to return to a Redash user
         user_friendly_error_message = "Error during request to server"
-        if self.error_message:
+        is_auth_failure = self.auth_http_code in AUTH_FAILURE_HTTP_CODES
+        if is_auth_failure:
+            # Say what failed and keep the server's own text (bounded). 403 is also sent
+            # for IP access list and permission denials, so it is not called an
+            # authentication failure. Built from response data only, never the token.
+            user_friendly_error_message += ": {} (HTTP {})".format(
+                (
+                    "Authentication failed"
+                    if self.auth_http_code == 401
+                    else "Access denied"
+                ),
+                self.auth_http_code,
+            )
+            detail = " ".join(str(self.error_message or "").split()).strip(": ")
+            if detail:
+                user_friendly_error_message += (
+                    ": " + detail[:MAX_AUTH_ERROR_DETAIL_CHARS]
+                )
+        elif self.error_message:
             user_friendly_error_message = "{}: {}".format(
                 user_friendly_error_message, self.error_message
             )
@@ -566,6 +590,8 @@ class RequestErrorInfo(
         except:
             error_context = DEFAULT_ERROR_CONTEXT
 
+        if is_auth_failure and not error_context:
+            return user_friendly_error_message
         return user_friendly_error_message + ". " + error_context
 
 

@@ -50,6 +50,7 @@ from databricks.sql.utils import (
     ThriftResultSetQueueFactory,
     _bound,
     RequestErrorInfo,
+    AUTH_FAILURE_HTTP_CODES,
     NoRetryReason,
     convert_arrow_based_set_to_arrow_table,
     convert_decimals_in_arrow_table,
@@ -449,6 +450,9 @@ class ThriftDatabricksClient(DatabricksClient):
             # - error, error_message always set when available
 
             error, error_message, retry_delay = None, None, None
+            # `code` keeps the previous request's value if this one gets no response;
+            # this one is set only by a response to this request.
+            self._transport.response_status = None
             try:
                 this_method_name = getattr(method, "__name__")
 
@@ -534,6 +538,7 @@ class ThriftDatabricksClient(DatabricksClient):
                 # Calling `close()` here releases the active HTTP connection back to the pool
                 self._transport.close()
 
+            response_status = getattr(self._transport, "response_status", None)
             return RequestErrorInfo(
                 error=error,
                 error_message=error_message,
@@ -541,6 +546,11 @@ class ThriftDatabricksClient(DatabricksClient):
                 http_code=getattr(self._transport, "code", None),
                 method=method.__name__,
                 request=request,
+                auth_http_code=(
+                    response_status
+                    if response_status in AUTH_FAILURE_HTTP_CODES
+                    else None
+                ),
             )
 
         # The real work:
