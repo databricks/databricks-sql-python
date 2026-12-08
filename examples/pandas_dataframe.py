@@ -26,9 +26,30 @@ except ImportError:
 
 QUERY = """
 SELECT * FROM VALUES
-  (1, 'alpha', CAST(12.34 AS DECIMAL(10, 2)), TIMESTAMP '2026-01-02 03:04:05', DATE '2026-01-02', CAST(NULL AS STRING)),
-  (2, 'beta', CAST(-0.50 AS DECIMAL(10, 2)), TIMESTAMP '2026-02-03 04:05:06', DATE '2026-02-03', 'note'),
-  (CAST(NULL AS INT), CAST(NULL AS STRING), CAST(NULL AS DECIMAL(10, 2)), CAST(NULL AS TIMESTAMP), CAST(NULL AS DATE), CAST(NULL AS STRING))
+  (
+    1,
+    'alpha',
+    CAST(12.34 AS DECIMAL(10, 2)),
+    TIMESTAMP '2026-01-02 03:04:05',
+    DATE '2026-01-02',
+    CAST(NULL AS STRING)
+  ),
+  (
+    2,
+    'beta',
+    CAST(-0.50 AS DECIMAL(10, 2)),
+    TIMESTAMP '2026-02-03 04:05:06',
+    DATE '2026-02-03',
+    'note'
+  ),
+  (
+    CAST(NULL AS INT),
+    CAST(NULL AS STRING),
+    CAST(NULL AS DECIMAL(10, 2)),
+    CAST(NULL AS TIMESTAMP),
+    CAST(NULL AS DATE),
+    CAST(NULL AS STRING)
+  )
   AS t(id, name, amount, created_at, created_on, note)
 """
 
