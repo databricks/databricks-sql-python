@@ -1,5 +1,4 @@
 [tool.poetry]
-source = []
 name = "databricks-sql-connector"
 version = "4.10.0"
 description = "Databricks SQL Connector for Python"

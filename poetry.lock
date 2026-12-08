@@ -2057,4 +2057,4 @@ pyarrow = ["pyarrow", "pyarrow", "pyarrow"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.10"
-content-hash = "5e256814dc201f6a4b1cc693e56ee84d487af9f6da0701e095903bcedbb0aa78"
+content-hash = "e673d3b9bf78bdf8e8456ef446859f4cd132dfd6f8da44e1a3e091e246fd2fe4"

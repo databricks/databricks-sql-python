@@ -1,13 +1,13 @@
 # Release History
 
 # Unreleased
-- Upgrade Databricks SQL Kernel to 1.6.0. This is the first tagged kernel release with the `_port`, `_connection_uri`, `credentials_provider` and `enable_query_result_lz4_compression` kernel options above, so they now work with a published `databricks-sql-kernel` wheel instead of only a build from `KERNEL_REV`.
-- Fresh `pip install databricks-sql-connector[kernel]` installs can resolve pyarrow 24-26 (the kernel wheel's constraint is now `>=23.0.1,<27`), so Python 3.11+ installs can use a pyarrow release clear of CVE-2026-92287.
+- Upgrade Databricks SQL Kernel to 1.6.0. This is the first tagged kernel release with the `_port`, `_connection_uri`, `credentials_provider` and `enable_query_result_lz4_compression` kernel options listed below, so they now work with a published `databricks-sql-kernel` wheel instead of only a build from `KERNEL_REV`.
+- Fresh `pip install databricks-sql-connector[kernel]` installs can now resolve pyarrow 24-26, since the kernel wheel's constraint widened to `>=23.0.1,<27`.
 - Kernel connections bundle SOCKS proxy support from the environment and post-quantum TLS key exchange (`X25519MLKEM768`); set `DATABRICKS_KERNEL_DISABLE_PQC=1` to turn the latter off.
 - A kernel TLS write after the peer resets the connection now fails with `EPIPE` instead of killing a Python process that restored default `SIGPIPE` handling.
 - Honor `enable_query_result_lz4_compression` on kernel connections (`use_kernel=True`).
 - Support `credentials_provider` on kernel connections (`use_kernel=True`), with the same header refresh and token federation as Thrift.
-- Honor `_port` and `_connection_uri` on kernel connections (`use_kernel=True`), as Thrift does. Requires a databricks-sql-kernel release that includes databricks/databricks-sql-kernel#505.
+- Honor `_port` and `_connection_uri` on kernel connections (`use_kernel=True`), as Thrift does. Requires databricks-sql-kernel 1.6.0+, which ships databricks/databricks-sql-kernel#505.
 - Speed up `fetchone()`, `fetchmany()` and `fetchall()` by building each result `Row` with fewer Python calls. The rows are unchanged. Large results and many concurrent cursors in one process benefit most.
 
 # 4.10.0 (2026-11-24)
