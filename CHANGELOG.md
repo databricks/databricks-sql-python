@@ -1,6 +1,7 @@
 # Release History
 
 # Unreleased
+- `cursor.description` now reports `null` for VOID columns and `interval_year_month` or `interval_day_time` for INTERVAL columns instead of `string` ([#336](https://github.com/databricks/databricks-sql-python/issues/336)). These columns no longer compare equal to `databricks.sql.STRING`.
 - Honor `enable_query_result_lz4_compression` on kernel connections (`use_kernel=True`).
 - Support `credentials_provider` on kernel connections (`use_kernel=True`), with the same header refresh and token federation as Thrift.
 - Honor `_port` and `_connection_uri` on kernel connections (`use_kernel=True`), as Thrift does. Requires a databricks-sql-kernel release that includes databricks/databricks-sql-kernel#505.

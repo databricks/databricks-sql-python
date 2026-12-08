@@ -398,15 +398,29 @@ class TestPySQLCoreSuite(
             map_type = list
             map_val = [(1, 2), (3, 4)]
 
-        null_type = "null" if float(sql.__version__[0:2]) < 2.0 else "string"
         self.range_queries = CoreTestMixin.range_queries + [
-            ("NULL", null_type, type(None), None),
+            ("NULL", "null", type(None), None),
             ("array(1, 2, 3)", "array", array_type, array_val),
             ("struct(1 as a, 2 as b)", "struct", struct_type, struct_val),
             ("map(1, 2, 3, 4)", "map", map_type, map_val),
         ]
 
         self.run_tests_on_queries({})
+
+    def test_void_and_interval_description_type_codes(self):
+        # Issue #336: VOID and INTERVAL columns used to be reported as 'string'.
+        with self.cursor({}) as cursor:
+            cursor.execute(
+                "SELECT CAST(NULL AS VOID) AS v, INTERVAL '13' MONTH AS ym, "
+                "INTERVAL '1 02:03:04' DAY TO SECOND AS dt, 'x' AS s"
+            )
+            assert [d[1] for d in cursor.description] == [
+                "null",
+                "interval_year_month",
+                "interval_day_time",
+                "string",
+            ]
+            assert cursor.fetchall()[0][0] is None
 
     @skipIf(pysql_has_version("<", "2"), "requires pysql v2")
     def test_incorrect_query_throws_exception(self):

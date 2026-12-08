@@ -114,6 +114,85 @@ def test_description_uses_databricks_type_name_for_variant():
     assert desc[1][1] == "string"
 
 
+def test_description_recovers_void_and_interval_from_metadata():
+    """VOID and INTERVAL columns arrive as Arrow ``Utf8`` with
+    ``databricks.type_name`` ``NULL`` / ``INTERVAL`` (the qualifier is in
+    ``databricks.type_interval_type``). ``description`` must report ``null``
+    and ``interval_*``. The metadata below was captured
+    from a live SQL warehouse (issue #336)."""
+    schema = pa.schema(
+        [
+            pa.field(
+                "n",
+                pa.string(),
+                metadata={
+                    b"databricks.type_name": b"NULL",
+                    b"databricks.type_text": b"VOID",
+                    b"Spark:DataType:SqlName": b"VOID",
+                    b"Spark:DataType:JsonType": b'"void"',
+                },
+            ),
+            pa.field(
+                "ym",
+                pa.string(),
+                metadata={
+                    b"databricks.type_name": b"INTERVAL",
+                    b"databricks.type_interval_type": b"YEAR TO MONTH",
+                    b"databricks.type_text": b"INTERVAL YEAR TO MONTH",
+                    b"Spark:DataType:SqlName": b"INTERVAL YEAR TO MONTH",
+                    b"Spark:DataType:JsonType": b'"interval year to month"',
+                },
+            ),
+            pa.field(
+                "dt",
+                pa.string(),
+                metadata={
+                    b"databricks.type_name": b"INTERVAL",
+                    b"databricks.type_interval_type": b"DAY TO SECOND",
+                    b"databricks.type_text": b"INTERVAL DAY TO SECOND",
+                    b"Spark:DataType:SqlName": b"INTERVAL DAY TO SECOND",
+                    b"Spark:DataType:JsonType": b'"interval day to second"',
+                },
+            ),
+            pa.field("s", pa.string(), metadata={b"databricks.type_name": b"STRING"}),
+        ]
+    )
+    desc = description_from_arrow_schema(schema)
+    assert [d[1] for d in desc] == [
+        "null",
+        "interval_year_month",
+        "interval_day_time",
+        "string",
+    ]
+
+
+@pytest.mark.parametrize(
+    "arrow_type, type_name, interval_type, expected",
+    [
+        (pa.null(), b"NULL", None, "null"),
+        (pa.large_string(), b"NULL", None, "null"),
+        (pa.string(), b"INTERVAL", None, "interval"),
+        (pa.string(), b"INTERVAL", b"DAY", "interval_day_time"),
+        (pa.string(), b"INTERVAL", b"HOUR", "interval_day_time"),
+        (pa.string(), b"INTERVAL", b"YEAR", "interval_year_month"),
+        (pa.string(), b"INTERVAL", b"MONTH", "interval_year_month"),
+        (pa.string(), b"interval", b"year to month", "interval_year_month"),
+        # A native Arrow type is never overridden by the remap.
+        (pa.month_day_nano_interval(), b"INTERVAL", b"DAY", "month_day_nano_interval"),
+        (pa.int32(), b"NULL", None, "int"),
+        (pa.int32(), b"INTERVAL", b"DAY", "int"),
+    ],
+)
+def test_description_void_and_interval_remap_edge_cases(
+    arrow_type, type_name, interval_type, expected
+):
+    metadata = {b"databricks.type_name": type_name}
+    if interval_type is not None:
+        metadata[b"databricks.type_interval_type"] = interval_type
+    schema = pa.schema([pa.field("c", arrow_type, metadata=metadata)])
+    assert description_from_arrow_schema(schema)[0][1] == expected
+
+
 @pytest.mark.parametrize(
     "metadata_value, expected",
     [

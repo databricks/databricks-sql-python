@@ -3134,6 +3134,123 @@ class ThriftBackendTestSuite(unittest.TestCase):
                 self.assertIsNone(result[6])
 
     @unittest.skipIf(pyarrow is None, "Requires pyarrow")
+    def test_hive_schema_to_description_void_and_interval(self):
+        # Issue #336: the server sends VOID and INTERVAL columns as STRING_TYPE
+        # and names the logical type only in the Arrow field metadata. The
+        # metadata below was captured from a live SQL warehouse.
+        def meta(sql_name):
+            return {
+                b"Spark:DataType:SqlName": sql_name.encode(),
+                b"Spark:DataType:JsonType": ('"%s"' % sql_name.lower()).encode(),
+            }
+
+        columns = [
+            ("n", "VOID", "null"),
+            ("ym", "INTERVAL YEAR TO MONTH", "interval_year_month"),
+            ("y", "INTERVAL YEAR", "interval_year_month"),
+            ("m", "INTERVAL MONTH", "interval_year_month"),
+            ("dt", "INTERVAL DAY TO SECOND", "interval_day_time"),
+            ("d", "INTERVAL DAY", "interval_day_time"),
+            ("h", "INTERVAL HOUR", "interval_day_time"),
+            ("mi", "INTERVAL MINUTE TO SECOND", "interval_day_time"),
+            ("s", "STRING", "string"),
+        ]
+        t_table_schema = ttypes.TTableSchema(
+            columns=[
+                ttypes.TColumnDesc(
+                    columnName=name,
+                    typeDesc=self._make_type_desc(ttypes.TTypeId.STRING_TYPE),
+                )
+                for name, _, _ in columns
+            ]
+        )
+        schema_bytes = (
+            pyarrow.schema(
+                [
+                    pyarrow.field(n, pyarrow.string(), metadata=meta(t))
+                    for n, t, _ in columns
+                ]
+            )
+            .serialize()
+            .to_pybytes()
+        )
+
+        description = ThriftDatabricksClient._hive_schema_to_description(
+            t_table_schema, schema_bytes
+        )
+
+        self.assertEqual(
+            [(d[0], d[1]) for d in description],
+            [(name, expected) for name, _, expected in columns],
+        )
+
+    @unittest.skipIf(pyarrow is None, "Requires pyarrow")
+    def test_col_to_description_void_and_interval_edge_cases(self):
+        test_cases = [
+            ("lower_void", b"void", "null"),
+            ("lower_interval", b"interval day to second", "interval_day_time"),
+            ("lower_ym", b"interval year to month", "interval_year_month"),
+            ("padded_void", b" VOID ", "null"),
+            ("void_with_suffix", b"VOID DAY", "string"),
+            ("bare_interval", b"INTERVAL", "interval"),
+            ("interval_garbage", b"INTERVAL (", "string"),
+            ("interval_bad_qualifier", b"INTERVAL FOO", "string"),
+            ("interval_bad_to", b"INTERVAL DAY TO FOO", "string"),
+            ("not_interval", b"INTERVALS", "string"),
+            ("void_prefix_only", b"VOIDED", "string"),
+            ("array_of_interval", b"ARRAY<INTERVAL DAY>", "string"),
+        ]
+        for column_name, sql_name, expected_type in test_cases:
+            with self.subTest(column_name=column_name):
+                col = ttypes.TColumnDesc(
+                    columnName=column_name,
+                    typeDesc=self._make_type_desc(ttypes.TTypeId.STRING_TYPE),
+                )
+                field = pyarrow.field(
+                    column_name,
+                    pyarrow.string(),
+                    metadata={b"Spark:DataType:SqlName": sql_name},
+                )
+                result = ThriftDatabricksClient._col_to_description(col, field)
+                self.assertEqual(result[1], expected_type)
+
+    @unittest.skipIf(pyarrow is None, "Requires pyarrow")
+    def test_col_to_description_void_and_interval_only_remap_string_type(self):
+        # Columns the server already types (NULL_TYPE, INTERVAL_*, complex
+        # types) must keep their Thrift type name whatever the metadata says.
+        test_cases = [
+            ("null_col", ttypes.TTypeId.NULL_TYPE, b"VOID", "null"),
+            (
+                "ym_col",
+                ttypes.TTypeId.INTERVAL_YEAR_MONTH_TYPE,
+                b"INTERVAL DAY",
+                "interval_year_month",
+            ),
+            (
+                "dt_col",
+                ttypes.TTypeId.INTERVAL_DAY_TIME_TYPE,
+                b"INTERVAL YEAR",
+                "interval_day_time",
+            ),
+            ("array_col", ttypes.TTypeId.ARRAY_TYPE, b"ARRAY<INTERVAL DAY>", "array"),
+            ("array_void_col", ttypes.TTypeId.ARRAY_TYPE, b"VOID", "array"),
+            ("int_col", ttypes.TTypeId.INT_TYPE, b"INTERVAL DAY", "int"),
+        ]
+        for column_name, type_id, sql_name, expected_type in test_cases:
+            with self.subTest(column_name=column_name):
+                col = ttypes.TColumnDesc(
+                    columnName=column_name,
+                    typeDesc=self._make_type_desc(type_id),
+                )
+                field = pyarrow.field(
+                    column_name,
+                    pyarrow.string(),
+                    metadata={b"Spark:DataType:SqlName": sql_name},
+                )
+                result = ThriftDatabricksClient._col_to_description(col, field)
+                self.assertEqual(result[1], expected_type)
+
+    @unittest.skipIf(pyarrow is None, "Requires pyarrow")
     def test_hive_schema_to_description(self):
         test_cases = [
             (

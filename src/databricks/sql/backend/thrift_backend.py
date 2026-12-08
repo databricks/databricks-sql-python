@@ -832,6 +832,27 @@ class ThriftDatabricksClient(DatabricksClient):
                     )
                     if logical_type:
                         cleaned_type = logical_type.group(1).decode("ascii").lower()
+                    elif type_entry.primitiveEntry.type == ttypes.TTypeId.STRING_TYPE:
+                        # VOID and INTERVAL (e.g. "INTERVAL DAY TO SECOND") arrive as
+                        # STRING_TYPE.
+                        qualifier = rb"(year|month|day|hour|minute|second)"
+                        void_or_interval = re.fullmatch(
+                            rb"(void)|(interval)(?: "
+                            + qualifier
+                            + rb"(?: to (?:year|month|day|hour|minute|second))?)?",
+                            sql_type.strip(),
+                            re.IGNORECASE,
+                        )
+                        if void_or_interval:
+                            first = void_or_interval.group(3)
+                            if void_or_interval.group(1):
+                                cleaned_type = "null"
+                            elif first is None:
+                                cleaned_type = "interval"
+                            elif first.lower() in (b"year", b"month"):
+                                cleaned_type = "interval_year_month"
+                            else:
+                                cleaned_type = "interval_day_time"
             except Exception as e:
                 logger.debug(f"Could not extract logical type from field: {e}")
 

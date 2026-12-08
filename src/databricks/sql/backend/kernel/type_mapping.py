@@ -103,11 +103,11 @@ def description_from_arrow_schema(schema: pyarrow.Schema) -> List[Tuple]:
     ``VARIANT`` → ``Utf8``). To recover the precise Databricks type
     name, we consult the field's metadata first — the kernel writes
     the server-reported type into ``databricks.type_name`` (see
-    ``databricks_sql_kernel::reader::metadata_keys``). Today only
-    ``VARIANT`` is special-cased here for parity with the Thrift
-    backend's behaviour; other precise types (``INTERVAL_*``,
-    ``GEOMETRY``, ``GEOGRAPHY``) collapse to their Arrow shape on
-    both backends and don't need a remap.
+    ``databricks_sql_kernel::reader::metadata_keys``). ``VARIANT``,
+    ``ARRAY`` / ``MAP`` / ``STRUCT``, ``GEOMETRY`` / ``GEOGRAPHY``,
+    ``VOID`` (``null``) and ``INTERVAL`` (``interval_year_month`` /
+    ``interval_day_time``) are special-cased here for parity with the
+    Thrift backend's behaviour.
 
     ``precision`` / ``scale`` are extracted from ``Decimal128Type`` /
     ``Decimal256Type`` so DECIMAL columns expose the same
@@ -149,14 +149,21 @@ def _precision_scale_for_arrow_type(
     return None, None
 
 
+def _is_string_or_null(arrow_type: pyarrow.DataType) -> bool:
+    return (
+        pyarrow.types.is_string(arrow_type)
+        or pyarrow.types.is_large_string(arrow_type)
+        or pyarrow.types.is_null(arrow_type)
+    )
+
+
 def _databricks_type_for_field(field: pyarrow.Field) -> str:
     """Pick the PEP 249 type code for a single field.
 
     Consults the field's Arrow metadata under
     ``databricks.type_name`` (written by the kernel from the SEA
     response's column type) so types that collapse onto a generic
-    Arrow shape can still be distinguished. This matters in two
-    cases:
+    Arrow shape can still be distinguished. This matters for:
 
     - ``VARIANT`` (always ``Utf8`` on the wire — no Arrow shape
       distinguishes it from ``STRING``).
@@ -169,6 +176,8 @@ def _databricks_type_for_field(field: pyarrow.Field) -> str:
       SQL type in ``description`` even when ``complexTypesAsArrow``
       is off and the wire payload is a JSON string; we match that
       by recovering the type name from manifest metadata.
+    - ``VOID`` (``NULL``) and ``INTERVAL`` (``Utf8`` on the wire; the
+      qualifier is in ``databricks.type_interval_type``).
     """
     md = field.metadata or {}
     # `databricks.type_name` is bytes (Arrow metadata is always
@@ -194,6 +203,19 @@ def _databricks_type_for_field(field: pyarrow.Field) -> str:
             "geometry",
         }:
             return decoded
+        # VOID arrives as ``NULL`` and every INTERVAL qualifier as ``INTERVAL``
+        # (qualifier in ``databricks.type_interval_type``), both as ``Utf8``.
+        # Other Arrow types are left alone.
+        if decoded == "null" and _is_string_or_null(field.type):
+            return "null"
+        if decoded == "interval" and _is_string_or_null(field.type):
+            qualifier = md.get(b"databricks.type_interval_type")
+            if not qualifier:
+                return "interval"
+            qualifier_upper = qualifier.decode("ascii", errors="replace").upper()
+            if "YEAR" in qualifier_upper or "MONTH" in qualifier_upper:
+                return "interval_year_month"
+            return "interval_day_time"
     return _arrow_type_to_dbapi_string(field.type)
 
 
