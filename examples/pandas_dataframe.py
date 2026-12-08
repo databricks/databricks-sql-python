@@ -47,7 +47,8 @@ with sql.connect(
             print(df_arrow.dtypes)
 
         # Option 2: rows and column names from cursor.description. No PyArrow needed.
-        # In the DataFrame, DECIMAL values are decimal.Decimal objects and DATE values are datetime.date objects.
+        # In the DataFrame, DECIMAL values are decimal.Decimal objects and DATE values are
+        # datetime.date objects.
         cursor.execute(QUERY)
         columns = [column[0] for column in cursor.description]
         df_rows = pandas.DataFrame(cursor.fetchall(), columns=columns)
