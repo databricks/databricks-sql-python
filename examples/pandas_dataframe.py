@@ -11,7 +11,15 @@ There are two ways to do it:
    column names in cursor.description. This does not need PyArrow.
 
 The query is a literal SELECT over a few rows, so it does not read any tables.
-Replace it with your own query.
+Replace it with your own query. Two things to know when you do:
+
+- By default pandas stores an integer column that contains a NULL as float64, which cannot
+  hold every BIGINT exactly (values above 2**53 are rounded). Option 1 below maps integer
+  columns to pandas' nullable integer types to avoid that. For Option 2, pass dtype=object
+  to pandas.DataFrame() if you need exact large integers.
+- Give every result column a unique name (alias duplicate names, such as an id column from
+  each side of a join). With older PyArrow and pandas versions, to_pandas() raises
+  "Found non-unique column index" otherwise.
 """
 
 import os
@@ -62,14 +70,21 @@ with sql.connect(
     with connection.cursor() as cursor:
         if pyarrow is not None:
             # Option 1: Arrow table to pandas. Requires PyArrow.
+            # The types_mapper keeps integer columns that contain NULLs as nullable integers
+            # (Int32, Int64) instead of float64.
+            nullable_integers = {
+                pyarrow.int32(): pandas.Int32Dtype(),
+                pyarrow.int64(): pandas.Int64Dtype(),
+            }
             cursor.execute(QUERY)
-            df_arrow = cursor.fetchall_arrow().to_pandas()
+            table = cursor.fetchall_arrow()
+            df_arrow = table.to_pandas(types_mapper=nullable_integers.get)
             print(df_arrow)
             print(df_arrow.dtypes)
 
         # Option 2: rows and column names from cursor.description. No PyArrow needed.
         # In the DataFrame, DECIMAL values are decimal.Decimal objects and DATE values are
-        # datetime.date objects.
+        # datetime.date objects. The id column is float64 here because it contains a NULL.
         cursor.execute(QUERY)
         columns = [column[0] for column in cursor.description]
         df_rows = pandas.DataFrame(cursor.fetchall(), columns=columns)
