@@ -235,6 +235,9 @@ class THttpClient(thrift.transport.THttpClient.THttpClient, CReadableTransport):
 
         # Get reply to flush the request
         self.code = self.__resp.status
+        # Unlike `code`, which keeps its last value, the caller resets this before each
+        # request, so it is set only if this request got a response.
+        self.response_status = self.code
         self.message = self.__resp.reason
         self.headers = self.__resp.headers
         self.__rbuf = BytesIO()

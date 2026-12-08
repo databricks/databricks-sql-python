@@ -1,6 +1,7 @@
 # Release History
 
 # Unreleased
+- On the Thrift backend, the `RequestError` for an HTTP 401 or 403 now says that authentication failed or access was denied, with the HTTP status and the server's error text from the response headers. The exception type, its `context` and the retry behavior are unchanged.
 - Honor `enable_query_result_lz4_compression` on kernel connections (`use_kernel=True`).
 - Support `credentials_provider` on kernel connections (`use_kernel=True`), with the same header refresh and token federation as Thrift.
 - Honor `_port` and `_connection_uri` on kernel connections (`use_kernel=True`), as Thrift does. Requires a databricks-sql-kernel release that includes databricks/databricks-sql-kernel#505.
