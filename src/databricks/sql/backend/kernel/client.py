@@ -245,18 +245,21 @@ def _kernel_geospatial_kwargs(value: bool) -> Dict[str, bool]:
 def _kernel_proxy_kwargs(host: str, proxy_auth_method: Optional[str]) -> Dict[str, Any]:
     """Build the kernel proxy kwargs for ``_proxy_auth_method="negotiate"``.
 
-    The proxy is discovered as on Thrift: ``getproxies()`` by scheme, falling
-    back to ``ALL_PROXY``, with the bypass check skipped. The kernel applies
-    ``NO_PROXY`` per request, so CloudFetch downloads from a bypassed host
-    still reach the proxy with a token while the workspace host itself
-    bypasses it. When a proxy applies, the kernel gets its URL, the
-    ``NO_PROXY`` list and a callable that creates a fresh token for
-    ``HTTP@<proxy host>``. The kernel calls it at session open and once more on
-    a proxy 407, and fails closed if it raises. No proxy, unset and ``basic``
-    pass nothing, so the kernel keeps its environment-proxy behavior. Any other
-    value raises once a proxy is found, as on Thrift.
+    The proxy is looked up with ``getproxies()`` by scheme, with the bypass
+    check skipped; unlike Thrift, ``ALL_PROXY`` is used when no
+    scheme-specific proxy is set. The kernel applies ``NO_PROXY`` per
+    request, so CloudFetch downloads from a bypassed host still reach the
+    proxy with a token while the workspace host itself bypasses it. When a
+    proxy applies, the kernel gets its URL, the ``NO_PROXY`` list (plus the
+    workspace host when ``proxy_bypass()`` matches it, as on Thrift, so the
+    macOS and Windows system lists cover it) and a callable that creates a
+    fresh token for ``HTTP@<proxy host>``. The kernel calls it at session open
+    and once more on a proxy 407, and fails closed if it raises. No proxy,
+    unset, empty and ``basic`` pass nothing, so the kernel keeps its
+    environment-proxy behavior. Any other value raises ``ValueError`` once a
+    proxy is found, as on Thrift.
     """
-    if proxy_auth_method is None or proxy_auth_method == "basic":
+    if not proxy_auth_method or proxy_auth_method == "basic":
         return {}
     # A ``_connection_uri`` host is ``scheme://host[:port]``; look the proxy up by
     # its scheme and bare hostname, as Thrift does.
@@ -283,6 +286,10 @@ def _kernel_proxy_kwargs(host: str, proxy_auth_method: Optional[str]) -> Dict[st
         ),
     }
     bypass = urllib.request.getproxies().get("no")
+    # A macOS or Windows system proxy brings no "no" entry, so add the
+    # workspace host when the system bypass list matches it, as Thrift does.
+    if target.hostname and urllib.request.proxy_bypass(target.hostname):
+        bypass = f"{bypass},{target.hostname}" if bypass else target.hostname
     if bypass:
         kwargs["proxy_bypass_hosts"] = bypass
     return kwargs
@@ -527,6 +534,11 @@ class KernelDatabricksClient(DatabricksClient):
         # token's in-process lifetime as short as possible.
         auth_kwargs: Dict[str, Any] = {}
         tls_kwargs: Dict[str, Any] = {}
+        # Built outside the try so an unsupported ``_proxy_auth_method`` raises
+        # a plain ``ValueError``, as on Thrift, rather than an OperationalError.
+        proxy_kwargs = _kernel_proxy_kwargs(
+            self._server_hostname, self._proxy_auth_method
+        )
         try:
             auth_kwargs = kernel_auth_kwargs(
                 self._auth_provider,
@@ -558,9 +570,6 @@ class KernelDatabricksClient(DatabricksClient):
                         "that accepts a connection port."
                     )
                 port_kwargs["port"] = self._port
-            proxy_kwargs = _kernel_proxy_kwargs(
-                self._server_hostname, self._proxy_auth_method
-            )
             max_connections_kwargs: Dict[str, Any] = {}
             if _kernel_session_accepts_kwarg("max_connections"):
                 max_connections_kwargs["max_connections"] = self._max_connections

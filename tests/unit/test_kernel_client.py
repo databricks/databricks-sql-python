@@ -16,6 +16,7 @@ from __future__ import annotations
 import sys
 import threading
 import types
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from unittest.mock import call, MagicMock
@@ -678,6 +679,7 @@ _HOST = "example.cloud.databricks.com"
     "method, env, expected",
     [
         pytest.param(None, {"HTTPS_PROXY": "http://p:3128"}, {}, id="unset"),
+        pytest.param("", {"HTTPS_PROXY": "http://p:3128"}, {}, id="empty-is-unset"),
         pytest.param("basic", {"HTTPS_PROXY": "http://u:pw@p:3128"}, {}, id="basic"),
         pytest.param("negotiate", {}, {}, id="no-proxy"),
         pytest.param(
@@ -686,7 +688,7 @@ _HOST = "example.cloud.databricks.com"
             {
                 "proxy_url": "http://p.corp:3128",
                 "token_host": "p.corp",
-                "proxy_bypass_hosts": ".databricks.com",
+                "proxy_bypass_hosts": ".databricks.com," + _HOST,
             },
             id="host-in-no-proxy-still-gets-proxy-and-bypass-list",
         ),
@@ -771,7 +773,7 @@ def test_open_session_proxy_kwargs(monkeypatch, method, env, expected):
     assert proxy == expected
 
 
-@pytest.mark.parametrize("method", ["Negotiate", "NEGOTIATE", "kerberos", ""])
+@pytest.mark.parametrize("method", ["Negotiate", "NEGOTIATE", "kerberos"])
 def test_unsupported_proxy_auth_method_raises_once_proxy_found(monkeypatch, method):
     """Like Thrift, the value is case-sensitive and an unsupported one raises
     only when a proxy applies."""
@@ -782,6 +784,57 @@ def test_unsupported_proxy_auth_method_raises_once_proxy_found(monkeypatch, meth
         kernel_client._kernel_proxy_kwargs(_HOST, method)
     monkeypatch.delenv("HTTPS_PROXY")
     assert kernel_client._kernel_proxy_kwargs(_HOST, method) == {}
+
+
+def test_open_session_unsupported_proxy_auth_method_raises_plain_value_error(
+    monkeypatch,
+):
+    """open_session lets the ValueError through unwrapped, as on Thrift."""
+    for name in ("ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://p.corp:3128")
+
+    def fake_session(**kw):
+        raise AssertionError("must not construct a session")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname=_HOST,
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        proxy_auth_method="kerberos",
+    )
+    with pytest.raises(ValueError, match="Unsupported proxy_auth_method") as info:
+        c.open_session(session_configuration=None, catalog=None, schema=None)
+    assert type(info.value) is ValueError
+
+
+@pytest.mark.parametrize("bypassed", [True, False])
+def test_negotiate_system_bypass_list_covers_workspace_host(monkeypatch, bypassed):
+    """A macOS or Windows system proxy has no "no" entry; the workspace host is
+    added to the kernel bypass list when ``proxy_bypass()`` matches it."""
+    monkeypatch.setattr(
+        urllib.request, "getproxies", lambda: {"https": "http://p.corp:3128"}
+    )
+    checked = []
+    monkeypatch.setattr(
+        urllib.request,
+        "proxy_bypass",
+        lambda host: checked.append(host) or bypassed,
+    )
+    monkeypatch.setattr(
+        kernel_client, "_kernel_session_accepts_kwarg", lambda name: True
+    )
+
+    kwargs = kernel_client._kernel_proxy_kwargs(f"https://{_HOST}:8443", "negotiate")
+
+    assert kwargs["proxy_url"] == "http://p.corp:3128"
+    assert checked == [_HOST]
+    if bypassed:
+        assert kwargs["proxy_bypass_hosts"] == _HOST
+    else:
+        assert "proxy_bypass_hosts" not in kwargs
 
 
 @pytest.mark.parametrize(

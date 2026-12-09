@@ -127,8 +127,9 @@ only `NO_PROXY`. A token is created when the session opens and once more if
 the proxy answers 407, and it is sent only to the proxy. If no token can be
 created (no ticket, expired ticket, missing package), the connection fails
 before any request; it never falls back to Basic or a direct connection.
-Negotiate on the kernel backend needs an `https://` workspace; an `http://`
-workspace fails with `InvalidArgument`.
+Negotiate on the kernel backend needs an `https://` workspace: when a proxy is
+found for an `http://` workspace (`HTTP_PROXY`, or `ALL_PROXY`), the connection
+fails with `ProgrammingError`.
 
 ## Proxy Bypass
 
