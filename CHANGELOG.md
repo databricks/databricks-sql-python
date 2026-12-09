@@ -1,6 +1,7 @@
 # Release History
 
 # Unreleased
+- Kernel connections (`use_kernel=True`) now honor `_retry_dangerous_codes`, `_respect_server_retry_after_header` and `_retry_max_redirects`, and apply the Thrift retry defaults, bounds and attempt count with sub-second delays kept. `_retry_delay_default` and `_enable_v3_retries=False` log a warning there because they have no kernel equivalent.
 - Honor `enable_query_result_lz4_compression` on kernel connections (`use_kernel=True`).
 - Support `credentials_provider` on kernel connections (`use_kernel=True`), with the same header refresh and token federation as Thrift.
 - Honor `_port` and `_connection_uri` on kernel connections (`use_kernel=True`), as Thrift does. Requires a databricks-sql-kernel release that includes databricks/databricks-sql-kernel#505.
