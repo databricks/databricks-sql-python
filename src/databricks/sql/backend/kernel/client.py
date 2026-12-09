@@ -1418,8 +1418,10 @@ def _kernel_retry_kwargs(retry_options: Dict[str, Any]) -> Dict[str, Any]:
 
     Out-of-range values are clamped to the same bounds with the same
     warning as Thrift, and ``retry_delay_min > retry_delay_max`` raises
-    the same ``ValueError``. ``_retry_delay_default`` has no kernel
-    counterpart; ``session.py`` warns when it is supplied.
+    the same ``ValueError``. A negative ``_retry_max_redirects`` also
+    raises ``ValueError``, because the kernel takes an unsigned count.
+    ``_retry_delay_default`` has no kernel counterpart; ``session.py``
+    warns when it is supplied.
     """
     # Mirrors thrift_backend's ``_retry_policy`` so the two paths share
     # defaults/bounds. Duplicated here because the kernel backend must
