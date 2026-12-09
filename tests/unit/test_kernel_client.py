@@ -3024,6 +3024,11 @@ class TestKernelRetryKwargs:
         out = kernel_client._kernel_retry_kwargs({"retry_max_redirects": 0})
         assert "retry_max_redirects" not in out
 
+    def test_negative_max_redirects_raises_value_error(self):
+        # The kernel binding takes an unsigned count; -1 would overflow.
+        with pytest.raises(ValueError, match="_retry_max_redirects must be >= 0"):
+            kernel_client._kernel_retry_kwargs({"retry_max_redirects": -1})
+
     def test_retry_delay_default_has_no_mapping(self):
         # _retry_delay_default isn't forwarded by session.py and isn't a
         # recognised key here — it has no kernel equivalent.

@@ -1484,9 +1484,15 @@ def _kernel_retry_kwargs(retry_options: Dict[str, Any]) -> Dict[str, Any]:
         kwargs["retry_require_retry_after"] = True
 
     # Thrift ignores a falsy limit (``if _max_redirects:``), so 0 keeps
-    # the default redirect handling here too.
+    # the default redirect handling here too. The kernel binding takes an
+    # unsigned count, so a negative value is rejected instead of overflowing.
     max_redirects = retry_options.get("retry_max_redirects")
     if max_redirects:
+        if int(max_redirects) < 0:
+            raise ValueError(
+                "_retry_max_redirects must be >= 0 on the kernel backend; "
+                "got {}".format(max_redirects)
+            )
         kwargs["retry_max_redirects"] = int(max_redirects)
 
     return kwargs
