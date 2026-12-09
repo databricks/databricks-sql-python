@@ -67,10 +67,12 @@ requests-kerberos = {version = "^0.15.0", optional = true}
 # is ``abi3`` with ``Requires-Python: >=3.9`` (built ``abi3-py39``); the
 # dependency remains gated to the connector's Python >= 3.10 support floor.
 #
-# Floor is 1.5.0 (``^1.5.0`` == ``>=1.5.0,<2.0.0``), allowing compatible
-# 1.x releases while keeping the next major upgrade deliberate. The kernel's
-# pyarrow constraint remains >=23.0.1,<24.
-databricks-sql-kernel = {version = "^1.5.0", optional = true, python = ">=3.10"}
+# Floor is 1.7.0 (``^1.7.0`` == ``>=1.7.0,<2.0.0``), allowing compatible
+# 1.x releases while keeping the next major upgrade deliberate. Kernel 1.6.0
+# was yanked from PyPI: its pyarrow floor (``>=23.0.1``) forced NumPy 1.x
+# environments (DBR 15.4/16.4) onto pyarrow 26, which needs NumPy 2. 1.7.0
+# lowers the kernel's pyarrow floor to ``>=14.0.1,<27`` on Python 3.10+.
+databricks-sql-kernel = {version = "^1.7.0", optional = true, python = ">=3.10"}
 
 
 [tool.poetry.extras]
@@ -80,11 +82,11 @@ pyarrow = ["pyarrow"]
 #
 # The kernel result path (``backend/kernel/result_set.py``) needs
 # pyarrow, but it is NOT listed in this extra on purpose: the published
-# kernel wheel declares ``pyarrow>=23.0.1,<24`` as a hard runtime
-# dependency, so ``pip install ...[kernel]`` already pulls a compatible
-# pyarrow transitively. Listing bare ``pyarrow`` here additionally
+# kernel wheel declares ``pyarrow>=14.0.1,<27`` (Python 3.10+) as a hard
+# runtime dependency, so ``pip install ...[kernel]`` already pulls a
+# compatible pyarrow transitively. Listing bare ``pyarrow`` here additionally
 # forces poetry to co-resolve an unconstrained pyarrow against the
-# kernel's ``>=23.0.1,<24``. The kernel's own dependency metadata is the
+# kernel's ``>=14.0.1,<27``. The kernel's own dependency metadata is the
 # single source of truth for the pyarrow floor.
 kernel = ["databricks-sql-kernel"]
 
