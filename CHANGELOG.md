@@ -1,7 +1,7 @@
 # Release History
 
 # Unreleased
-- Upgrade Databricks SQL Kernel to 1.7.0. This is the first tagged kernel release with the `_port`, `_connection_uri`, `credentials_provider` and `enable_query_result_lz4_compression` kernel options listed below, so they now work with a published `databricks-sql-kernel` wheel instead of only a build from `KERNEL_REV`.
+- Upgrade Databricks SQL Kernel to 1.7.0. This is the first non-yanked kernel release on PyPI with the `_port`, `_connection_uri`, `credentials_provider` and `enable_query_result_lz4_compression` kernel options listed below, so they now work with a published `databricks-sql-kernel` wheel instead of only a build from `KERNEL_REV`.
 - Kernel 1.6.0 was yanked from PyPI: its pyarrow floor (`>=23.0.1`) forced installs on NumPy 1.x environments (such as DBR 15.4/16.4) to replace their installed pyarrow with 26, which requires NumPy 2 and fails to import. Kernel 1.7.0 lowers the floor to `pyarrow>=14.0.1,<27` on Python 3.10+, so `pip install databricks-sql-connector[kernel]` keeps an already-installed compatible pyarrow instead of breaking NumPy 1.x environments.
 - Kernel connections bundle SOCKS proxy support from the environment and post-quantum TLS key exchange (`X25519MLKEM768`); set `DATABRICKS_KERNEL_DISABLE_PQC=1` to turn the latter off.
 - A kernel TLS write after the peer resets the connection now fails with `EPIPE` instead of killing a Python process that restored default `SIGPIPE` handling.
