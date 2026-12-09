@@ -18,7 +18,7 @@ import threading
 import types
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
-from unittest.mock import MagicMock
+from unittest.mock import call, MagicMock
 
 import pytest
 
@@ -541,6 +541,136 @@ def test_geospatial_option_rejects_non_bool():
         kernel_client._kernel_geospatial_kwargs("false")
 
 
+@pytest.mark.parametrize("port", [8443, 443, 0])
+def test_open_session_passes_port_to_kernel_as_port_kwarg(monkeypatch, port):
+    """A set ``_port`` reaches the binding as ``port=`` as is. The host is passed
+    unchanged: the kernel validates the port and applies it, not the driver."""
+    captured = {}
+
+    def fake_session(**kw):
+        captured.update(kw)
+        return MagicMock(session_id="sess-id")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        port=port,
+    )
+    c.open_session(session_configuration=None, catalog=None, schema=None)
+
+    assert captured["host"] == "example.cloud.databricks.com"
+    assert captured["port"] == port
+
+
+def test_open_session_sends_no_port_kwarg_without_a_port(monkeypatch):
+    """An unset ``_port`` sends no ``port`` kwarg, so the default path is unchanged."""
+    captured = {}
+
+    def fake_session(**kw):
+        captured.update(kw)
+        return MagicMock(session_id="sess-id")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+    )
+    c.open_session(session_configuration=None, catalog=None, schema=None)
+
+    assert "port" not in captured
+    assert captured["host"] == "example.cloud.databricks.com"
+
+
+def test_open_session_port_on_a_kernel_without_port_raises_not_supported(
+    monkeypatch,
+):
+    def fake_session_without_port(host, http_path, *, enable_geospatial_support=False):
+        raise AssertionError("must not construct a session")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session_without_port)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        port=8443,
+    )
+
+    with pytest.raises(NotSupportedError, match="newer databricks-sql-kernel"):
+        c.open_session(session_configuration=None, catalog=None, schema=None)
+
+
+class _CountingProvider(AccessTokenAuthProvider):
+    def __init__(self):
+        super().__init__("unused")
+        self.calls = 0
+
+    def add_headers(self, request_headers):
+        self.calls += 1
+        request_headers["Authorization"] = f"Bearer prov#{self.calls}"
+
+
+def _provider_client(provider):
+    return kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=provider,
+        ssl_options=None,
+        auth_options={"credentials_provider": object(), "access_token": "pat#1"},
+    )
+
+
+def test_open_session_passes_credentials_provider_as_header_provider(monkeypatch):
+    """The kernel gets the connector's provider as a callable, not a token snapshot."""
+    captured = {}
+
+    def fake_session(**kw):
+        captured.update(kw)
+        return MagicMock(session_id="sess-id")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    provider = _CountingProvider()
+    _provider_client(provider).open_session(
+        session_configuration=None, catalog=None, schema=None
+    )
+
+    assert captured["auth_type"] == "external"
+    assert "access_token" not in captured
+    assert provider.calls == 0
+    assert captured["header_provider"]() == {"Authorization": "Bearer prov#1"}
+    assert captured["header_provider"]() == {"Authorization": "Bearer prov#2"}
+
+
+def test_open_session_credentials_provider_on_an_old_kernel_raises_not_supported(
+    monkeypatch,
+):
+    def fake_session_without_header_provider(
+        host,
+        http_path,
+        *,
+        auth_type=None,
+        access_token=None,
+        enable_geospatial_support=False,
+    ):
+        raise AssertionError("must not construct a session")
+
+    monkeypatch.setattr(
+        kernel_client._kernel, "Session", fake_session_without_header_provider
+    )
+    with pytest.raises(
+        NotSupportedError,
+        match="credentials_provider requires a newer databricks-sql-kernel",
+    ):
+        _provider_client(_CountingProvider()).open_session(
+            session_configuration=None, catalog=None, schema=None
+        )
+
+
 def test_open_session_passes_phase_7_telemetry_kwargs_to_kernel(monkeypatch):
     """Kernel telemetry phase 7 added binding/runtime identity and
     telemetry config kwargs to ``databricks_sql_kernel.Session``."""
@@ -1007,6 +1137,42 @@ def test_execute_command_forwards_row_limit(row_limit):
     )
 
     stmt.set_row_limit.assert_called_once_with(row_limit)
+
+
+@pytest.mark.parametrize("async_op", [False, True])
+def test_execute_command_forwards_lz4_compression_before_dispatch(async_op):
+    client = _make_client()
+    client._kernel_session = MagicMock()
+    cursor = MagicMock(arraysize=100, buffer_size_bytes=1024)
+    cases = [(True, True), (False, False), (0, False)]
+    statements = [MagicMock() for _ in cases]
+    client._kernel_session.statement.side_effect = statements
+
+    for stmt, (value, expected) in zip(statements, cases):
+        stmt.execute.return_value = MagicMock(
+            statement_id="stmt-id",
+            arrow_schema=MagicMock(return_value=pa.schema([("x", pa.int64())])),
+        )
+        stmt.submit.return_value.statement_id = "stmt-id"
+        client.execute_command(
+            operation="SELECT 1",
+            session_id=MagicMock(),
+            max_rows=1,
+            max_bytes=1,
+            lz4_compression=value,
+            cursor=cursor,
+            use_cloud_fetch=True,
+            parameters=[],
+            async_op=async_op,
+            enforce_embedded_schema_correctness=False,
+        )
+
+        dispatch = call.submit() if async_op else call.execute()
+        stmt.set_lz4_compression.assert_called_once_with(expected)
+        assert stmt.set_lz4_compression.call_args.args[0] is expected
+        assert stmt.method_calls.index(call.set_lz4_compression(expected)) < (
+            stmt.method_calls.index(dispatch)
+        )
 
 
 # ---------------------------------------------------------------------------
