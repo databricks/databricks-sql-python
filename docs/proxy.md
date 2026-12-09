@@ -118,13 +118,17 @@ python your_script.py
 **Kernel backend (`use_kernel=True`):** `negotiate` also works on the kernel
 backend, including Reyden connections that recover onto it. It needs the
 `requests-kerberos` package, which the `[kernel]` extra does not install. The
-proxy and `NO_PROXY` are discovered the same way as above, and a bypassed host
-connects directly. The macOS and Windows system bypass lists apply only to the
+proxy is discovered the same way as above, with `ALL_PROXY` used when no
+scheme-specific variable is set. The workspace host bypasses the proxy when it
+is listed in `NO_PROXY`, while other hosts that are not listed, such as
+CloudFetch storage, still reach the proxy with a token, as on Thrift. The macOS and Windows system bypass lists apply only to the
 workspace host; for other hosts, such as CloudFetch storage, the kernel honors
 only `NO_PROXY`. A token is created when the session opens and once more if
 the proxy answers 407, and it is sent only to the proxy. If no token can be
 created (no ticket, expired ticket, missing package), the connection fails
 before any request; it never falls back to Basic or a direct connection.
+Negotiate on the kernel backend needs an `https://` workspace; an `http://`
+workspace fails with `InvalidArgument`.
 
 ## Proxy Bypass
 

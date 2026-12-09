@@ -245,21 +245,30 @@ def _kernel_geospatial_kwargs(value: bool) -> Dict[str, bool]:
 def _kernel_proxy_kwargs(host: str, proxy_auth_method: Optional[str]) -> Dict[str, Any]:
     """Build the kernel proxy kwargs for ``_proxy_auth_method="negotiate"``.
 
-    The proxy is discovered as on Thrift (``getproxies()`` + ``proxy_bypass``).
-    When a proxy applies, the kernel gets its URL, the ``NO_PROXY`` list and a
-    callable that creates a fresh token for ``HTTP@<proxy host>``. The kernel
-    calls it at session open and once more on a proxy 407, and fails closed if
-    it raises. No proxy, a bypassed host, unset and ``basic`` pass nothing, so
-    the kernel keeps its environment-proxy behavior.
+    The proxy is discovered as on Thrift: ``getproxies()`` by scheme, falling
+    back to ``ALL_PROXY``, with the bypass check skipped. The kernel applies
+    ``NO_PROXY`` per request, so CloudFetch downloads from a bypassed host
+    still reach the proxy with a token while the workspace host itself
+    bypasses it. When a proxy applies, the kernel gets its URL, the
+    ``NO_PROXY`` list and a callable that creates a fresh token for
+    ``HTTP@<proxy host>``. The kernel calls it at session open and once more on
+    a proxy 407, and fails closed if it raises. No proxy, unset and ``basic``
+    pass nothing, so the kernel keeps its environment-proxy behavior. Any other
+    value raises once a proxy is found, as on Thrift.
     """
-    if proxy_auth_method != "negotiate":
+    if proxy_auth_method is None or proxy_auth_method == "basic":
         return {}
     # A ``_connection_uri`` host is ``scheme://host[:port]``; look the proxy up by
     # its scheme and bare hostname, as Thrift does.
     target = urllib.parse.urlsplit(host if "://" in host else f"https://{host}")
-    proxy = detect_proxy(target.scheme, target.hostname)
+    proxy = detect_proxy(target.scheme, target.hostname, skip_bypass=True)
+    if not proxy:
+        # With only ALL_PROXY set the kernel still uses it.
+        proxy = urllib.request.getproxies().get("all")
     if not proxy:
         return {}
+    if proxy_auth_method != "negotiate":
+        raise ValueError(f"Unsupported proxy_auth_method: {proxy_auth_method}")
     if not _kernel_session_accepts_kwarg("proxy_negotiate_token"):
         raise NotSupportedError(
             "_proxy_auth_method='negotiate' requires a newer databricks-sql-kernel "

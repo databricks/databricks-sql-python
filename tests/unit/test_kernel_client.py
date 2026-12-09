@@ -682,9 +682,25 @@ _HOST = "example.cloud.databricks.com"
         pytest.param("negotiate", {}, {}, id="no-proxy"),
         pytest.param(
             "negotiate",
-            {"HTTPS_PROXY": "http://p:3128", "NO_PROXY": ".databricks.com"},
-            {},
-            id="host-bypassed",
+            {"HTTPS_PROXY": "http://p.corp:3128", "NO_PROXY": ".databricks.com"},
+            {
+                "proxy_url": "http://p.corp:3128",
+                "token_host": "p.corp",
+                "proxy_bypass_hosts": ".databricks.com",
+            },
+            id="host-in-no-proxy-still-gets-proxy-and-bypass-list",
+        ),
+        pytest.param(
+            "negotiate",
+            {"ALL_PROXY": "http://a.corp:3128"},
+            {"proxy_url": "http://a.corp:3128", "token_host": "a.corp"},
+            id="all-proxy-fallback",
+        ),
+        pytest.param(
+            "negotiate",
+            {"HTTPS_PROXY": "http://p.corp:3128", "ALL_PROXY": "http://a.corp:3128"},
+            {"proxy_url": "http://p.corp:3128", "token_host": "p.corp"},
+            id="scheme-proxy-beats-all-proxy",
         ),
         pytest.param(
             "negotiate",
@@ -708,14 +724,19 @@ _HOST = "example.cloud.databricks.com"
             },
             id="bypass-list-forwarded",
         ),
-        pytest.param(
-            "unknown", {"HTTPS_PROXY": "http://p:3128"}, {}, id="unknown-unchanged"
-        ),
+        pytest.param("unknown", {}, {}, id="unknown-without-proxy-unchanged"),
     ],
 )
 def test_open_session_proxy_kwargs(monkeypatch, method, env, expected):
     """Only ``negotiate`` with an applicable proxy reaches the kernel."""
-    for name in ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"):
+    for name in (
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
@@ -750,6 +771,19 @@ def test_open_session_proxy_kwargs(monkeypatch, method, env, expected):
     assert proxy == expected
 
 
+@pytest.mark.parametrize("method", ["Negotiate", "NEGOTIATE", "kerberos", ""])
+def test_unsupported_proxy_auth_method_raises_once_proxy_found(monkeypatch, method):
+    """Like Thrift, the value is case-sensitive and an unsupported one raises
+    only when a proxy applies."""
+    for name in ("ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://p.corp:3128")
+    with pytest.raises(ValueError, match="Unsupported proxy_auth_method"):
+        kernel_client._kernel_proxy_kwargs(_HOST, method)
+    monkeypatch.delenv("HTTPS_PROXY")
+    assert kernel_client._kernel_proxy_kwargs(_HOST, method) == {}
+
+
 @pytest.mark.parametrize(
     "uri_host, env, expected_url",
     [
@@ -765,8 +799,8 @@ def test_open_session_proxy_kwargs(monkeypatch, method, env, expected):
                 "HTTPS_PROXY": "http://p.corp:3128",
                 "NO_PROXY": "example.cloud.databricks.com",
             },
-            None,
-            id="uri-host-bypassed",
+            "http://p.corp:3128",
+            id="uri-host-in-no-proxy-keeps-proxy",
         ),
         pytest.param(
             "http://example.cloud.databricks.com",
@@ -781,7 +815,14 @@ def test_negotiate_proxy_kwargs_for_connection_uri_host(
 ):
     """A ``_connection_uri`` host (``scheme://host:port``) is matched by its scheme
     and bare hostname, like Thrift."""
-    for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+    for name in (
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ):
         monkeypatch.delenv(name, raising=False)
     for name in ("NO_PROXY", "no_proxy"):
         monkeypatch.delenv(name, raising=False)
@@ -798,6 +839,8 @@ def test_negotiate_proxy_kwargs_for_connection_uri_host(
 
 def test_negotiate_proxy_with_old_kernel_fails_closed(monkeypatch):
     monkeypatch.setenv("HTTPS_PROXY", "http://p.corp:3128")
+    monkeypatch.delenv("ALL_PROXY", raising=False)
+    monkeypatch.delenv("all_proxy", raising=False)
     monkeypatch.delenv("NO_PROXY", raising=False)
     monkeypatch.delenv("no_proxy", raising=False)
     monkeypatch.setattr(
