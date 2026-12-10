@@ -906,6 +906,27 @@ def test_volume_put_from_input_stream(kernel_conn_params, catalog, schema, tmp_p
     assert target.read_bytes() == b"\x00streamed"
 
 
+def test_volume_get_runs_when_another_connection_fetches_it(
+    kernel_conn_params, catalog, schema, tmp_path
+):
+    source = tmp_path / "source.csv"
+    source.write_bytes(b"id\n1\n")
+    target = tmp_path / "target.csv"
+    volume_path = _volume_path(catalog, schema)
+    params = dict(kernel_conn_params, staging_allowed_local_path=str(tmp_path))
+    with sql.connect(**params) as submitter, sql.connect(**params) as fetcher:
+        with submitter.cursor() as cursor:
+            cursor.execute(f"PUT '{source}' INTO '{volume_path}' OVERWRITE")
+            try:
+                cursor.execute_async(f"GET '{volume_path}' TO '{target}'")
+                with fetcher.cursor() as resumer:
+                    resumer.active_command_id = cursor.active_command_id
+                    resumer.get_async_execution_result()
+            finally:
+                cursor.execute(f"REMOVE '{volume_path}'")
+    assert target.read_bytes() == b"id\n1\n"
+
+
 def test_volume_put_outside_allowed_path_raises(
     kernel_conn_params, catalog, schema, tmp_path
 ):

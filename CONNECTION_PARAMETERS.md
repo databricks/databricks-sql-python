@@ -263,7 +263,8 @@ are forwarded when supported by the installed kernel binding.
   `execute()`, or `get_async_execution_result()` for an async statement. It
   resolves symlinks before checking local paths against
   `staging_allowed_local_path`, and `_socket_timeout` is the transfer's idle
-  limit. Unlike Thrift, the instruction row stays readable after the transfer,
+  limit. Unlike Thrift, Kernel reads `staging_allowed_local_path` when the
+  connection opens, the instruction row stays readable after the transfer,
   removing a missing object succeeds, and error messages come from the kernel.
 
 > All kernel-path behavior reflects the current **early-access** surface and is

@@ -1203,15 +1203,45 @@ def test_execute_command_forwards_lz4_compression_before_dispatch(async_op):
 
 
 @pytest.mark.parametrize(
-    "staging_allowed_local_path, input_stream, paths, input_bytes",
+    "staging_allowed_local_path, paths",
+    [(None, []), ("/data", ["/data"]), (["/a", "/b"], ["/a", "/b"])],
+)
+def test_open_session_passes_volume_allowed_paths_to_kernel(
+    monkeypatch, staging_allowed_local_path, paths
+):
+    captured = {}
+
+    def fake_session(**kw):
+        captured.update(kw)
+        sess = MagicMock()
+        sess.session_id = "sess-id"
+        return sess
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        staging_allowed_local_path=staging_allowed_local_path,
+    )
+
+    c.open_session(session_configuration=None, catalog=None, schema=None)
+
+    assert captured["volume_allowed_paths"] == paths
+
+
+@pytest.mark.parametrize("async_op", [False, True])
+@pytest.mark.parametrize(
+    "make_input_stream, input_bytes",
     [
-        (None, None, [], None),
-        ("/data", io.BytesIO(b"\x00bytes"), ["/data"], b"\x00bytes"),
-        (["/a", "/b"], io.StringIO("text"), ["/a", "/b"], b"text"),
+        (lambda: None, None),
+        (lambda: io.BytesIO(b"\x00bytes"), b"\x00bytes"),
+        (lambda: io.StringIO("text"), b"text"),
     ],
 )
-def test_execute_command_sets_volume_options_before_dispatch(
-    staging_allowed_local_path, input_stream, paths, input_bytes
+def test_execute_command_sets_volume_input_before_dispatch(
+    make_input_stream, input_bytes, async_op
 ):
     client = _make_client()
     client._kernel_session = MagicMock()
@@ -1220,28 +1250,28 @@ def test_execute_command_sets_volume_options_before_dispatch(
         statement_id="stmt-id",
         arrow_schema=MagicMock(return_value=pa.schema([("x", pa.int64())])),
     )
-    cursor = MagicMock(arraysize=100, buffer_size_bytes=1024)
-    cursor.connection.staging_allowed_local_path = staging_allowed_local_path
+    stmt.submit.return_value.statement_id = "stmt-id"
 
     client.execute_command(
-        operation="PUT 'f' INTO '/Volumes/c/s/v/f'",
+        operation="PUT '__input_stream__' INTO '/Volumes/c/s/v/f'",
         session_id=MagicMock(),
         max_rows=1,
         max_bytes=1,
         lz4_compression=False,
-        cursor=cursor,
+        cursor=MagicMock(arraysize=100, buffer_size_bytes=1024),
         use_cloud_fetch=True,
         parameters=[],
-        async_op=False,
+        async_op=async_op,
         enforce_embedded_schema_correctness=False,
-        input_stream=input_stream,
+        input_stream=make_input_stream(),
     )
 
-    options = call.set_volume_options(
-        paths, remove_not_found_is_success=True, input_bytes=input_bytes
-    )
-    assert stmt.method_calls.count(options) == 1
-    assert stmt.method_calls.index(options) < stmt.method_calls.index(call.execute())
+    dispatch = call.submit() if async_op else call.execute()
+    if input_bytes is None:
+        stmt.set_volume_input.assert_not_called()
+    else:
+        upload = call.set_volume_input(input_bytes)
+        assert stmt.method_calls.index(upload) < stmt.method_calls.index(dispatch)
 
 
 # ---------------------------------------------------------------------------

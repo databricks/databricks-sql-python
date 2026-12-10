@@ -306,6 +306,7 @@ class KernelDatabricksClient(DatabricksClient):
         # The kernel binding owns type and range validation.
         self._request_timeout_secs = kwargs.get("request_timeout_secs")
         self._max_connections = kwargs.get("max_connections")
+        self._staging_allowed_local_path = kwargs.get("staging_allowed_local_path")
         self._use_cloud_fetch = kwargs.get("use_cloud_fetch", True)
         self._max_download_threads = kwargs.get("max_download_threads", 16)
         if (
@@ -467,6 +468,14 @@ class KernelDatabricksClient(DatabricksClient):
             max_connections_kwargs: Dict[str, Any] = {}
             if _kernel_session_accepts_kwarg("max_connections"):
                 max_connections_kwargs["max_connections"] = self._max_connections
+            # Volume transfers, including those of statements another connection
+            # submitted, use these directories; an empty list still runs a REMOVE
+            # and a PUT from input_stream.
+            volume_kwargs: Dict[str, Any] = {}
+            if _kernel_session_accepts_kwarg("volume_allowed_paths"):
+                volume_kwargs["volume_allowed_paths"] = _allowed_paths(
+                    self._staging_allowed_local_path
+                )
             # Forward caller / connector HTTP headers. The kernel applies
             # them on every request; a caller ``User-Agent`` is appended
             # to the kernel's base UA. Only pass the kwarg when there's
@@ -514,6 +523,7 @@ class KernelDatabricksClient(DatabricksClient):
                 **geospatial_kwargs,
                 **port_kwargs,
                 **max_connections_kwargs,
+                **volume_kwargs,
                 **http_headers_kwargs,
             )
         except Exception as exc:
@@ -639,14 +649,8 @@ class KernelDatabricksClient(DatabricksClient):
                     stmt.set_query_tags(query_tags)
                 if parameters:
                     bind_tspark_params(stmt, parameters)
-                # The server, not the SQL text, marks a statement as a Volume
-                # PUT, GET or REMOVE, so every statement carries the options
-                # the kernel uses to run its file transfer.
-                stmt.set_volume_options(
-                    _allowed_paths(cursor.connection.staging_allowed_local_path),
-                    remove_not_found_is_success=True,
-                    input_bytes=input_bytes,
-                )
+                if input_bytes is not None:
+                    stmt.set_volume_input(input_bytes)
                 if async_op:
                     async_exec = stmt.submit()
                     command_id = CommandId.from_sea_statement_id(
