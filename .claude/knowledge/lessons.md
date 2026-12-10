@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-11-18 -->
+<!-- distilled-through: 2026-12-10 -->
 
 ## Backend contracts and configuration
 - L-0001 (1×, log:2026-08-13): When changing cursor.description type_code strings, update every downstream conversion branch that matches them.
@@ -40,6 +40,7 @@
 - L-0032 (1×, #1022): KERNEL_REV changes CI source only. Shipping a kernel fix requires a released wheel and matching packaging floor/lock update, plus an in-repo E2E regression.
 - L-0033 (1×, #1020): Prove optional C acceleration actually executes and skip when unavailable. Choose input/output protocols separately and verify encoded bytes and nesting limits against the fallback.
 - L-0034 (1×, #1016): Carry sync result metadata into async get_execution_result. Read numModifiedRows from the existing terminal FINISHED_STATE status response via the shared helper, avoiding an extra RPC.
+- L-0070 (1×, #1104): Point raised dependency floors at non-yanked PyPI releases; check transitive pins (e.g. pyarrow) don't force upgrades that break preinstalled runtimes like NumPy 1.x DBR images, and call it the first non-yanked release, not the first tag.
 
 ## Logging and concurrency
 - L-0035 (2×, #924): pyo3-log caches effective logger levels. Reset its cache after relevant level changes/session setup and isolate cached state in tests.
@@ -57,3 +58,4 @@
 - L-0045 (1×, #1004): Recheck capability claims after tool upgrades; replacing version numbers inside old support statements does not validate them.
 - L-0046 (1×, #1013): Confirm targeted regression tests fail when their guarded check is removed; inject inputs where earlier sanitization cannot neutralize the case.
 - L-0047 (1×, #1045): Secret-bearing CI steps must run Python isolated or from a neutral directory, preventing checkout modules from shadowing trusted imports.
+- L-0071 (1×, #1107): When patching global clocks such as time.time, assert observable outcomes like the raised expiry error, not clock call counts; logging and library code also read the clock.
