@@ -253,8 +253,8 @@ def _kernel_proxy_kwargs(host: str, proxy_auth_method: Optional[str]) -> Dict[st
     proxy applies, the kernel gets its URL, the ``NO_PROXY`` list (plus the
     workspace host when ``proxy_bypass()`` matches it, as on Thrift, so the
     macOS and Windows system lists cover it) and a callable that creates a
-    fresh token for ``HTTP@<proxy host>``. The kernel calls it at session open
-    and once more on a proxy 407, and fails closed if it raises. No proxy,
+    fresh token for ``HTTP@<proxy host>``. The kernel calls it for every new
+    proxy connection and fails that connection if it raises. No proxy,
     unset, empty and ``basic`` pass nothing, so the kernel keeps its
     environment-proxy behavior. Any other value raises ``ValueError`` once a
     proxy is found, as on Thrift.

@@ -114,7 +114,6 @@ def _generate_negotiate_headers(
     try:
         from requests_kerberos import HTTPKerberosAuth
 
-        _hide_spnego_tokens()
         logger.debug(
             "Attempting to generate Kerberos SPNEGO token for proxy: %s", proxy_hostname
         )
