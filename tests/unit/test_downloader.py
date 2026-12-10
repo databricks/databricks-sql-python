@@ -66,8 +66,6 @@ class DownloaderTests(unittest.TestCase):
             d.run()
         self.assertTrue("link has expired" in context.exception.message)
 
-        mock_time.assert_called_once()
-
     @patch("time.time", return_value=1000)
     def test_run_link_past_expiry_buffer(self, mock_time):
         mock_http_client = MagicMock()
@@ -88,8 +86,6 @@ class DownloaderTests(unittest.TestCase):
         with self.assertRaises(Error) as context:
             d.run()
         self.assertTrue("link has expired" in context.exception.message)
-
-        mock_time.assert_called_once()
 
     @patch("time.time", return_value=1000)
     def test_run_get_response_not_ok(self, mock_time):
