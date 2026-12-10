@@ -22,6 +22,7 @@ Run from the connector repo root:
 from __future__ import annotations
 
 import hashlib
+import io
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import select
 import socket
@@ -35,8 +36,8 @@ import databricks.sql as sql
 from databricks.sql.backend.types import CommandState
 from databricks.sql.exc import (
     DatabaseError,
-    NotSupportedError,
     OperationalError,
+    ProgrammingError,
     ServerOperationError,
 )
 
@@ -863,28 +864,60 @@ def test_scientific_notation_decimal_parameter_binds(conn):
         assert int(cur.fetchall()[0][0]) == 100
 
 
-# ── Staging / volume — fail loud, not silent no-op ────────────────
+# ── Volume PUT / GET / REMOVE ─────────────────────────────────────
 
 
-def test_staging_put_raises_not_supported(conn):
-    """A PUT (volume/staging) statement fails loud on the kernel path
-    rather than silently no-opping (which would make ETL ingest
-    stale/missing data). (CUJ-gap audit)"""
-    with conn.cursor() as cur:
-        with pytest.raises(NotSupportedError, match="staging"):
-            cur.execute("PUT '/tmp/x.csv' INTO '/Volumes/main/default/v/x.csv'")
+def _volume_path(catalog, schema):
+    return f"/Volumes/{catalog}/{schema}/e2etests/kernel_{uuid4().hex[:8]}.csv"
 
 
-def test_comment_prefixed_staging_put_raises_not_supported(conn):
-    """A comment-prefixed staging op (common in ETL scripts) must also
-    fail loud — the leading-verb detection strips SQL comments first, so
-    it can't slip past into the silent-no-op bug (PR #825 review #1)."""
-    with conn.cursor() as cur:
-        with pytest.raises(NotSupportedError, match="staging"):
-            cur.execute(
-                "-- upload the daily extract\n"
-                "PUT '/tmp/x.csv' INTO '/Volumes/main/default/v/x.csv'"
+def test_volume_put_get_remove(kernel_conn_params, catalog, schema, tmp_path):
+    source = tmp_path / "source.csv"
+    source.write_bytes(b"id\n1\n")
+    target = tmp_path / "target.csv"
+    volume_path = _volume_path(catalog, schema)
+    with sql.connect(
+        **kernel_conn_params, staging_allowed_local_path=str(tmp_path)
+    ) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(f"PUT '{source}' INTO '{volume_path}' OVERWRITE")
+            cursor.execute(f"GET '{volume_path}' TO '{target}'")
+            assert target.read_bytes() == b"id\n1\n"
+            cursor.execute(f"REMOVE '{volume_path}'")
+            with pytest.raises(OperationalError):
+                cursor.execute(f"GET '{volume_path}' TO '{tmp_path / 'gone.csv'}'")
+
+
+def test_volume_put_from_input_stream(kernel_conn_params, catalog, schema, tmp_path):
+    target = tmp_path / "target.bin"
+    volume_path = _volume_path(catalog, schema)
+    with sql.connect(
+        **kernel_conn_params, staging_allowed_local_path=str(tmp_path)
+    ) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"PUT '__input_stream__' INTO '{volume_path}'",
+                input_stream=io.BytesIO(b"\x00streamed"),
             )
+            try:
+                cursor.execute(f"GET '{volume_path}' TO '{target}'")
+            finally:
+                cursor.execute(f"REMOVE '{volume_path}'")
+    assert target.read_bytes() == b"\x00streamed"
+
+
+def test_volume_put_outside_allowed_path_raises(
+    kernel_conn_params, catalog, schema, tmp_path
+):
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    source = tmp_path / "source.csv"
+    source.write_bytes(b"id\n1\n")
+    with sql.connect(
+        **kernel_conn_params, staging_allowed_local_path=str(allowed)
+    ) as connection:
+        with connection.cursor() as cursor, pytest.raises(ProgrammingError):
+            cursor.execute(f"PUT '{source}' INTO '{_volume_path(catalog, schema)}'")
 
 
 # ── Error fidelity — diagnostic-info reaches .context ─────────────

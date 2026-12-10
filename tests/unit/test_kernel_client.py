@@ -13,6 +13,8 @@ client touches (``Session``, ``KernelError``, ``Statement``,
 
 from __future__ import annotations
 
+import errno
+import io
 import sys
 import threading
 import types
@@ -185,6 +187,26 @@ def test_reraise_forwards_extended_status_attributes():
     assert out.diagnostic_info == "org.apache.spark...stack"
     assert out.display_message == "user-facing msg"
     assert out.error_details_json == '{"k":1}'
+
+
+def test_local_file_error_becomes_os_error():
+    err = _FakeKernelError(code="NotFound", message="No such file or directory")
+    err.local_os_error = errno.ENOENT
+    err.local_path = "/data/missing.csv"
+    out = kernel_client._reraise_kernel_error(err)
+    assert isinstance(out, FileNotFoundError)
+    assert out.errno == errno.ENOENT
+    assert out.filename == "/data/missing.csv"
+
+
+def test_volume_storage_http_error_is_operational_error():
+    err = _FakeKernelError(
+        code="NotFound", message="Volume storage request failed: HTTP 404"
+    )
+    err.error_code = "VOLUME_STORAGE_HTTP_ERROR"
+    out = kernel_client._reraise_kernel_error(err)
+    assert isinstance(out, OperationalError)
+    assert "HTTP 404" in str(out)
 
 
 def test_server_operation_error_populates_context_like_thrift():
@@ -1176,69 +1198,50 @@ def test_execute_command_forwards_lz4_compression_before_dispatch(async_op):
 
 
 # ---------------------------------------------------------------------------
-# Staging / volume operations — fail loud (not silently no-op)
+# Volume operations
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "operation",
+    "staging_allowed_local_path, input_stream, paths, input_bytes",
     [
-        "PUT '/local/f.csv' INTO '/Volumes/c/s/v/f.csv'",
-        "  put '/local/f' into '/Volumes/...'",  # leading ws + lowercase
-        "GET '/Volumes/c/s/v/f' TO '/local/f'",
-        "REMOVE '/Volumes/c/s/v/f'",
+        (None, None, [], None),
+        ("/data", io.BytesIO(b"\x00bytes"), ["/data"], b"\x00bytes"),
+        (["/a", "/b"], io.StringIO("text"), ["/a", "/b"], b"text"),
     ],
 )
-def test_staging_operation_raises_not_supported(operation):
-    """Volume/staging PUT/GET/REMOVE must FAIL LOUD on the kernel path
-    (the kernel can't perform the presigned-URL transfer; silently
-    no-opping would make ETL ingest stale/missing data)."""
-    c = _make_client()
-    c._kernel_session = MagicMock()
-    cursor = MagicMock()
-    cursor.arraysize = 100
-    cursor.buffer_size_bytes = 1024
+def test_execute_command_sets_volume_options_before_dispatch(
+    staging_allowed_local_path, input_stream, paths, input_bytes
+):
+    client = _make_client()
+    client._kernel_session = MagicMock()
+    stmt = client._kernel_session.statement.return_value
+    stmt.execute.return_value = MagicMock(
+        statement_id="stmt-id",
+        arrow_schema=MagicMock(return_value=pa.schema([("x", pa.int64())])),
+    )
+    cursor = MagicMock(arraysize=100, buffer_size_bytes=1024)
+    cursor.connection.staging_allowed_local_path = staging_allowed_local_path
 
-    with pytest.raises(NotSupportedError, match="staging"):
-        c.execute_command(
-            operation=operation,
-            session_id=MagicMock(),
-            max_rows=1,
-            max_bytes=1,
-            lz4_compression=False,
-            cursor=cursor,
-            use_cloud_fetch=False,
-            parameters=[],
-            async_op=False,
-            enforce_embedded_schema_correctness=False,
-        )
+    client.execute_command(
+        operation="PUT 'f' INTO '/Volumes/c/s/v/f'",
+        session_id=MagicMock(),
+        max_rows=1,
+        max_bytes=1,
+        lz4_compression=False,
+        cursor=cursor,
+        use_cloud_fetch=True,
+        parameters=[],
+        async_op=False,
+        enforce_embedded_schema_correctness=False,
+        input_stream=input_stream,
+    )
 
-
-@pytest.mark.parametrize(
-    "operation, is_staging",
-    [
-        ("PUT '/f' INTO '/v'", True),
-        ("get '/v' to '/f'", True),
-        ("REMOVE '/v'", True),
-        # Comment-prefixed staging ops MUST still be caught — otherwise
-        # they slip into the silent-no-op bug this guard exists to close
-        # (regression: review #1 on PR #825). ETL scripts commonly
-        # prefix statements with comments.
-        ("-- upload the file\nPUT '/f' INTO '/v'", True),
-        ("/* staging */ PUT '/f' INTO '/v'", True),
-        ("/* c1 */\n  -- c2\n  get '/v' to '/f'", True),  # mixed, multiple
-        ("   \n\t PUT '/f' INTO '/v'", True),  # leading whitespace only
-        ("SELECT 'GET' AS x", False),  # word appears but not leading verb
-        ("SELECT * FROM puts", False),
-        ("-- PUT in a comment\nSELECT 1", False),  # verb only in comment
-        ("/* PUT */ SELECT 1", False),
-        ("INSERT INTO t VALUES (1)", False),
-        ("", False),
-        ("-- just a comment", False),  # comment only, no statement
-    ],
-)
-def test_is_staging_statement(operation, is_staging):
-    assert kernel_client._is_staging_statement(operation) is is_staging
+    options = call.set_volume_options(
+        paths, remove_not_found_is_success=True, input_bytes=input_bytes
+    )
+    assert stmt.method_calls.count(options) == 1
+    assert stmt.method_calls.index(options) < stmt.method_calls.index(call.execute())
 
 
 # ---------------------------------------------------------------------------
