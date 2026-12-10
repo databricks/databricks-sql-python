@@ -1,8 +1,16 @@
 # Release History
 
 # Unreleased
-- Speed up `fetchone()`, `fetchmany()` and `fetchall()` by building each result `Row` with fewer Python calls. The rows are unchanged. Large results and many concurrent cursors in one process benefit most.
 - Correct explicit `DecimalParameter` precision and scale ordering and honor a declared zero scale. Callers that followed the previously reversed parameter descriptions must use `precision` for total digits and `scale` for fractional digits. Explicit zero precision is now sent as declared instead of silently using automatic sizing.
+
+# 4.11.0 (2026-12-09)
+- Upgrade Databricks SQL Kernel to 1.7.0, the first non-yanked kernel release on PyPI with support for `credentials_provider`, `_port`, `_connection_uri`, and `enable_query_result_lz4_compression` on kernel connections.
+- Allow compatible installed PyArrow versions to remain in place on NumPy 1.x environments, including DBR 15.4 and 16.4.
+- Support SOCKS proxies configured through the environment on kernel connections.
+- Offer post-quantum TLS key exchange on kernel connections by default. Set `DATABRICKS_KERNEL_DISABLE_PQC=1` to disable it.
+- Prevent a kernel TLS write after a peer reset from terminating a process that uses the default `SIGPIPE` handler.
+- Preserve metadata rows with a null or empty table type on kernel connections.
+- Speed up `fetchone()`, `fetchmany()`, and `fetchall()` when building result rows.
 
 # 4.10.0 (2026-11-24)
 - Upgrade Databricks SQL Kernel to 1.5.0, with lower overhead for buffered fetches and closing drained cursors, and Arrow and Quinn security updates.

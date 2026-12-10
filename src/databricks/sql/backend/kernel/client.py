@@ -321,10 +321,12 @@ class KernelDatabricksClient(DatabricksClient):
         # toggles, mTLS client cert/key). ``http_headers`` is forwarded
         # to the kernel as custom request headers (it carries the
         # connector's composed ``User-Agent`` + any caller headers + the
-        # SPOG ``x-databricks-org-id``). ``http_client`` / ``port`` are
-        # still accept-and-ignore — the kernel manages its own HTTP
-        # stack.
+        # SPOG ``x-databricks-org-id``). ``port`` (the resolved ``_port``,
+        # or ``None``) is forwarded as the kernel's ``port`` kwarg, which
+        # the kernel applies to ``server_hostname``. ``http_client`` is
+        # accept-and-ignore — the kernel manages its own HTTP stack.
         self._server_hostname = server_hostname
+        self._port: Any = kwargs.get("port")
         self._http_path = http_path
         self._auth_provider = auth_provider
         self._ssl_options = ssl_options
@@ -478,6 +480,13 @@ class KernelDatabricksClient(DatabricksClient):
                 self._auth_provider,
                 self._auth_options,
             )
+            if "header_provider" in auth_kwargs and not (
+                _kernel_session_accepts_kwarg("header_provider")
+            ):
+                raise NotSupportedError(
+                    "credentials_provider requires a newer databricks-sql-kernel "
+                    "wheel that accepts a header provider."
+                )
             # Translate the connector's SSLOptions into the kernel's
             # ``tls_*`` Session kwargs. Empty when TLS is at defaults.
             tls_kwargs = _kernel_tls_kwargs(self._ssl_options)
@@ -488,6 +497,15 @@ class KernelDatabricksClient(DatabricksClient):
             geospatial_kwargs = _kernel_geospatial_kwargs(
                 self._enable_geospatial_support
             )
+            # The kernel validates the port and applies it to the host; unset sends nothing.
+            port_kwargs: Dict[str, Any] = {}
+            if self._port is not None:
+                if not _kernel_session_accepts_kwarg("port"):
+                    raise NotSupportedError(
+                        "_port requires a newer databricks-sql-kernel wheel "
+                        "that accepts a connection port."
+                    )
+                port_kwargs["port"] = self._port
             max_connections_kwargs: Dict[str, Any] = {}
             if _kernel_session_accepts_kwarg("max_connections"):
                 max_connections_kwargs["max_connections"] = self._max_connections
@@ -536,6 +554,7 @@ class KernelDatabricksClient(DatabricksClient):
                 **retry_kwargs,
                 **telemetry_kwargs,
                 **geospatial_kwargs,
+                **port_kwargs,
                 **max_connections_kwargs,
                 **http_headers_kwargs,
             )
@@ -666,6 +685,7 @@ class KernelDatabricksClient(DatabricksClient):
             try:
                 stmt.set_sql(operation)
                 stmt.set_row_limit(row_limit)
+                stmt.set_lz4_compression(bool(lz4_compression))
                 if query_tags:
                     # Per-statement query tags. The kernel serialises the
                     # dict (None value -> bare key) into the SEA

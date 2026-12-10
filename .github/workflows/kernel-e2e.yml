@@ -351,6 +351,11 @@ jobs:
       - name: Run async reader routing tests
         run: $CONNECTOR_VENV_PY -m pytest tests/unit/test_kernel_async_readers.py -m realkernel -v
 
+      - name: Run real-kernel session tests (port loopback dials)
+        # Published wheels without the `port` kwarg skip these, so run them
+        # against the wheel built from KERNEL_REV.
+        run: $CONNECTOR_VENV_PY -m pytest tests/unit/test_session.py -m realkernel -v
+
       - name: Run kernel e2e tests
         run: poetry run pytest tests/e2e/test_kernel_backend.py -v
 
