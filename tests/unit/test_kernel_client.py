@@ -1274,6 +1274,57 @@ def test_execute_command_sets_volume_input_before_dispatch(
         assert stmt.method_calls.index(upload) < stmt.method_calls.index(dispatch)
 
 
+def _execute_sync(client, operation, cursor=None, input_stream=None):
+    return client.execute_command(
+        operation=operation,
+        session_id=MagicMock(),
+        max_rows=1,
+        max_bytes=1,
+        lz4_compression=False,
+        cursor=cursor or MagicMock(arraysize=100, buffer_size_bytes=1024),
+        use_cloud_fetch=True,
+        parameters=[],
+        async_op=False,
+        enforce_embedded_schema_correctness=False,
+        input_stream=input_stream,
+    )
+
+
+def test_execute_command_reads_input_stream_only_for_a_stream_put():
+    client = _make_client()
+    client._kernel_session = MagicMock()
+    stmt = client._kernel_session.statement.return_value
+    stmt.execute.return_value = MagicMock(
+        statement_id="stmt-id",
+        arrow_schema=MagicMock(return_value=pa.schema([("x", pa.int64())])),
+    )
+    stream = io.BytesIO(b"bytes")
+
+    _execute_sync(client, "SELECT 1", input_stream=stream)
+
+    stmt.set_volume_input.assert_not_called()
+    assert stream.tell() == 0
+
+
+def test_execute_command_rewinds_input_stream_when_execute_fails():
+    client = _make_client()
+    client._kernel_session = MagicMock()
+    stmt = client._kernel_session.statement.return_value
+    stmt.execute.side_effect = RuntimeError("volume not found")
+    stream = io.BytesIO(b"xbytes")
+    stream.seek(1)
+
+    with pytest.raises(OperationalError):
+        _execute_sync(
+            client,
+            "PUT '__input_stream__' INTO '/Volumes/c/s/v/f'",
+            input_stream=stream,
+        )
+
+    stmt.set_volume_input.assert_called_once_with(b"bytes")
+    assert stream.tell() == 1
+
+
 # ---------------------------------------------------------------------------
 # Sync cancel wiring (cursor.cancel() during a blocking execute())
 # ---------------------------------------------------------------------------

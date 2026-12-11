@@ -623,9 +623,7 @@ class KernelDatabricksClient(DatabricksClient):
         if self._kernel_session is None:
             raise InterfaceError("Cannot execute_command without an open session.")
 
-        input_bytes = input_stream.read() if input_stream is not None else None
-        if isinstance(input_bytes, str):
-            input_bytes = input_bytes.encode("utf-8")
+        input_position = None
         try:
             stmt = self._kernel_session.statement()
         except Exception as exc:
@@ -649,7 +647,16 @@ class KernelDatabricksClient(DatabricksClient):
                     stmt.set_query_tags(query_tags)
                 if parameters:
                     bind_tspark_params(stmt, parameters)
-                if input_bytes is not None:
+                # As on Thrift, only a stream PUT reads input_stream. The
+                # kernel needs the bytes before the statement runs, so a
+                # failure seeks the stream back for a retry.
+                if input_stream is not None and "__input_stream__" in operation:
+                    seekable = getattr(input_stream, "seekable", None)
+                    if seekable is not None and seekable():
+                        input_position = input_stream.tell()
+                    input_bytes = input_stream.read()
+                    if isinstance(input_bytes, str):
+                        input_bytes = input_bytes.encode("utf-8")
                     stmt.set_volume_input(input_bytes)
                 if async_op:
                     async_exec = stmt.submit()
@@ -692,6 +699,11 @@ class KernelDatabricksClient(DatabricksClient):
                 # produced to reap it.
                 close_stmt = False
             except Exception as exc:
+                if input_stream is not None and input_position is not None:
+                    try:
+                        input_stream.seek(input_position)
+                    except Exception:
+                        pass
                 # Failed sync execute: publish the server-issued
                 # statement id (observed mid-execute via the canceller's
                 # inflight slot, still registered here — the finally pops

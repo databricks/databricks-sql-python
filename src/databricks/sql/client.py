@@ -1411,7 +1411,7 @@ class Cursor:
                 session_id_hex=self.connection.get_session_id_hex(),
             )
 
-        # Kernel backends reject staging operations before reaching these handlers.
+        # Only Thrift reaches these handlers; kernel backends transfer during execute.
         assert self.connection.http_client is not None
         with open(local_file, "rb") as fh:
             r = self.connection.http_client.request(
@@ -1982,19 +1982,19 @@ class Cursor:
         The command should be closed to free resources from the server.
         This method can be called from another thread.
         """
-        if self.active_command_id is not None:
-            self.backend.cancel_command(self.active_command_id)
-            return
-        # No command id yet. A backend whose synchronous ``execute()``
-        # blocks without first publishing a command id (the kernel
-        # backend) may still have a server statement in flight. Such a
-        # backend exposes ``cancel_running_cursor(cursor)`` -> bool to
-        # cancel it; it returns True if something was actually
-        # cancelled. Opt-in via getattr so the Thrift / SEA backends
-        # (which set ``active_command_id`` before blocking) are
+        # A backend whose synchronous ``execute()`` blocks without first
+        # publishing a command id (the kernel backend) exposes
+        # ``cancel_running_cursor(cursor)`` -> bool, True if it cancelled
+        # a statement in flight. Try it first: until that execute
+        # returns, ``active_command_id`` still names the cursor's
+        # previous statement. Opt-in via getattr so the Thrift / SEA
+        # backends (which set ``active_command_id`` before blocking) are
         # unaffected.
         cancel_running_cursor = getattr(self.backend, "cancel_running_cursor", None)
         if cancel_running_cursor is not None and cancel_running_cursor(self):
+            return
+        if self.active_command_id is not None:
+            self.backend.cancel_command(self.active_command_id)
             return
         logger.warning(
             "Attempting to cancel a command, but there is no "
