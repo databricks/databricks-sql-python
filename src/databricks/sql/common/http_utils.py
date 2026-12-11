@@ -1,3 +1,4 @@
+import base64
 import ssl
 import urllib.parse
 import urllib.request
@@ -31,18 +32,7 @@ def detect_and_parse_proxy(
     Returns:
         Tuple of (proxy_uri, proxy_headers) or (None, None) if no proxy
     """
-    try:
-        # returns a dictionary of scheme -> proxy server URL mappings.
-        # https://docs.python.org/3/library/urllib.request.html#urllib.request.getproxies
-        proxy = urllib.request.getproxies().get(scheme)
-    except (KeyError, AttributeError):
-        # No proxy found or getproxies() failed - disable proxy
-        proxy = None
-    else:
-        # Proxy found, but check if this host should bypass proxy (unless skipped)
-        if not skip_bypass and host and urllib.request.proxy_bypass(host):
-            proxy = None  # Host bypasses proxy per system rules
-
+    proxy = detect_proxy(scheme, host, skip_bypass)
     if not proxy:
         return None, None
 
@@ -58,6 +48,63 @@ def detect_and_parse_proxy(
         raise ValueError(f"Unsupported proxy_auth_method: {proxy_auth_method}")
 
     return proxy, proxy_headers
+
+
+def detect_proxy(
+    scheme: str, host: Optional[str], skip_bypass: bool = False
+) -> Optional[str]:
+    """Return the system proxy URL for ``scheme``, or None if there is none
+    or ``host`` bypasses it."""
+    try:
+        # returns a dictionary of scheme -> proxy server URL mappings.
+        # https://docs.python.org/3/library/urllib.request.html#urllib.request.getproxies
+        proxy = urllib.request.getproxies().get(scheme)
+    except (KeyError, AttributeError):
+        # No proxy found or getproxies() failed - disable proxy
+        return None
+    # Proxy found, but check if this host should bypass proxy (unless skipped)
+    if not skip_bypass and host and urllib.request.proxy_bypass(host):
+        return None  # Host bypasses proxy per system rules
+    return proxy
+
+
+class _DropSpnegoTokenLogs(logging.Filter):
+    """Drop pyspnego's DEBUG "<mech> step input/output: <token>" records."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return " step " not in str(record.msg)
+
+
+_SPNEGO_TOKEN_FILTER = _DropSpnegoTokenLogs()
+
+
+def _hide_spnego_tokens() -> None:
+    for name in ("spnego._gss", "spnego._negotiate", "spnego._sspi"):
+        spnego_logger = logging.getLogger(name)
+        if _SPNEGO_TOKEN_FILTER not in spnego_logger.filters:
+            spnego_logger.addFilter(_SPNEGO_TOKEN_FILTER)
+
+
+def negotiate_proxy_token(proxy_hostname: Optional[str]) -> bytes:
+    """Return one fresh raw Kerberos token for ``HTTP@<proxy_hostname>``.
+
+    Uses requests-kerberos like the Thrift path, but raises instead of
+    returning nothing so the caller fails closed.
+    """
+    try:
+        from requests_kerberos import HTTPKerberosAuth
+    except ImportError as e:
+        raise ImportError(
+            "_proxy_auth_method='negotiate' requires the requests-kerberos package"
+        ) from e
+    _hide_spnego_tokens()
+    header = HTTPKerberosAuth().generate_request_header(
+        None, proxy_hostname, is_preemptive=True
+    )
+    scheme, _, token = (header or "").partition(" ")
+    if scheme != "Negotiate" or not token:
+        raise ValueError("requests-kerberos returned no Negotiate token")
+    return base64.b64decode(token)
 
 
 def _generate_negotiate_headers(

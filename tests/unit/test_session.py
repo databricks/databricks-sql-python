@@ -1112,6 +1112,29 @@ class TestReydenThriftFallback:
             finally:
                 conn.close()
 
+    @pytest.mark.parametrize("route", ["explicit", "recovery", "cached"])
+    @pytest.mark.parametrize("method", [None, "basic", "negotiate"])
+    @patch("%s.session.ThriftDatabricksClient" % PACKAGE)
+    def test_kernel_routing_preserves_proxy_auth_method(
+        self, mock_thrift, method, route
+    ):
+        from databricks.sql.backend import reyden_warehouse_cache
+
+        mock_thrift.return_value.open_session.side_effect = self._reject()
+        if route == "cached":
+            reyden_warehouse_cache.mark_reyden(self.HOST, "wh-reyden")
+        kwargs = {} if method is None else {"_proxy_auth_method": method}
+        if route == "explicit":
+            kwargs["use_kernel"] = True
+
+        with self._fake_kernel() as mock_kernel:
+            conn = self._connect(**kwargs)
+            try:
+                assert conn.session.use_kernel is True
+                assert mock_kernel.call_args.kwargs["proxy_auth_method"] == method
+            finally:
+                conn.close()
+
     @patch("%s.session.ThriftDatabricksClient" % PACKAGE)
     def test_thrift_rejection_recovers_onto_kernel(self, mock_thrift):
         mock_thrift.return_value.open_session.side_effect = self._reject()

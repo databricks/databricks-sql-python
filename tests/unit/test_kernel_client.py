@@ -16,6 +16,7 @@ from __future__ import annotations
 import sys
 import threading
 import types
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from unittest.mock import call, MagicMock
@@ -669,6 +670,299 @@ def test_open_session_credentials_provider_on_an_old_kernel_raises_not_supported
         _provider_client(_CountingProvider()).open_session(
             session_configuration=None, catalog=None, schema=None
         )
+
+
+_HOST = "example.cloud.databricks.com"
+
+
+@pytest.mark.parametrize(
+    "method, env, expected",
+    [
+        pytest.param(None, {"HTTPS_PROXY": "http://p:3128"}, {}, id="unset"),
+        pytest.param("", {"HTTPS_PROXY": "http://p:3128"}, {}, id="empty-is-unset"),
+        pytest.param("basic", {"HTTPS_PROXY": "http://u:pw@p:3128"}, {}, id="basic"),
+        pytest.param("negotiate", {}, {}, id="no-proxy"),
+        pytest.param(
+            "negotiate",
+            {"HTTPS_PROXY": "http://p.corp:3128", "NO_PROXY": ".databricks.com"},
+            {
+                "proxy_url": "http://p.corp:3128",
+                "token_host": "p.corp",
+                "proxy_bypass_hosts": ".databricks.com," + _HOST,
+            },
+            id="host-in-no-proxy-still-gets-proxy-and-bypass-list",
+        ),
+        pytest.param(
+            "negotiate",
+            {"ALL_PROXY": "http://a.corp:3128"},
+            {"proxy_url": "http://a.corp:3128", "token_host": "a.corp"},
+            id="all-proxy-fallback",
+        ),
+        pytest.param(
+            "negotiate",
+            {"HTTPS_PROXY": "http://p.corp:3128", "ALL_PROXY": "http://a.corp:3128"},
+            {"proxy_url": "http://p.corp:3128", "token_host": "p.corp"},
+            id="scheme-proxy-beats-all-proxy",
+        ),
+        pytest.param(
+            "negotiate",
+            {"HTTPS_PROXY": "http://p.corp:3128"},
+            {"proxy_url": "http://p.corp:3128", "token_host": "p.corp"},
+            id="proxy",
+        ),
+        pytest.param(
+            "negotiate",
+            {"HTTPS_PROXY": "http://u:pw@p.corp:3128"},
+            {"proxy_url": "http://p.corp:3128", "token_host": "p.corp"},
+            id="userinfo-dropped",
+        ),
+        pytest.param(
+            "negotiate",
+            {"HTTPS_PROXY": "http://p.corp:3128", "NO_PROXY": "localhost,.internal"},
+            {
+                "proxy_url": "http://p.corp:3128",
+                "token_host": "p.corp",
+                "proxy_bypass_hosts": "localhost,.internal",
+            },
+            id="bypass-list-forwarded",
+        ),
+        pytest.param("unknown", {}, {}, id="unknown-without-proxy-unchanged"),
+    ],
+)
+def test_open_session_proxy_kwargs(monkeypatch, method, env, expected):
+    """Only ``negotiate`` with an applicable proxy reaches the kernel."""
+    for name in (
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    tokens = []
+    monkeypatch.setattr(
+        kernel_client,
+        "negotiate_proxy_token",
+        lambda host: tokens.append(host) or b"tok",
+    )
+    captured = {}
+
+    def fake_session(*, proxy_negotiate_token=None, **kw):
+        captured.update(kw)
+        if proxy_negotiate_token is not None:
+            assert proxy_negotiate_token() == b"tok"
+            captured["token_host"] = tokens[-1]
+        sess = MagicMock()
+        sess.session_id = "sess-id"
+        return sess
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname=_HOST,
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        proxy_auth_method=method,
+    )
+    c.open_session(session_configuration=None, catalog=None, schema=None)
+
+    proxy = {k: v for k, v in captured.items() if k.startswith(("proxy", "token"))}
+    assert proxy == expected
+
+
+@pytest.mark.parametrize("method", ["Negotiate", "NEGOTIATE", "kerberos"])
+def test_unsupported_proxy_auth_method_raises_once_proxy_found(monkeypatch, method):
+    """Like Thrift, the value is case-sensitive and an unsupported one raises
+    only when a proxy applies."""
+    for name in ("ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://p.corp:3128")
+    with pytest.raises(ValueError, match="Unsupported proxy_auth_method"):
+        kernel_client._kernel_proxy_kwargs(_HOST, method)
+    monkeypatch.delenv("HTTPS_PROXY")
+    assert kernel_client._kernel_proxy_kwargs(_HOST, method) == {}
+
+
+def test_open_session_unsupported_proxy_auth_method_raises_plain_value_error(
+    monkeypatch,
+):
+    """open_session lets the ValueError through unwrapped, as on Thrift."""
+    for name in ("ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://p.corp:3128")
+
+    def fake_session(**kw):
+        raise AssertionError("must not construct a session")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname=_HOST,
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        proxy_auth_method="kerberos",
+    )
+    with pytest.raises(ValueError, match="Unsupported proxy_auth_method") as info:
+        c.open_session(session_configuration=None, catalog=None, schema=None)
+    assert type(info.value) is ValueError
+
+
+@pytest.mark.parametrize("bypassed", [True, False])
+def test_negotiate_system_bypass_list_covers_workspace_host(monkeypatch, bypassed):
+    """A macOS or Windows system proxy has no "no" entry; the workspace host is
+    added to the kernel bypass list when ``proxy_bypass()`` matches it."""
+    monkeypatch.setattr(
+        urllib.request, "getproxies", lambda: {"https": "http://p.corp:3128"}
+    )
+    checked = []
+    monkeypatch.setattr(
+        urllib.request,
+        "proxy_bypass",
+        lambda host: checked.append(host) or bypassed,
+    )
+    monkeypatch.setattr(
+        kernel_client, "_kernel_session_accepts_kwarg", lambda name: True
+    )
+
+    kwargs = kernel_client._kernel_proxy_kwargs(f"https://{_HOST}:8443", "negotiate")
+
+    assert kwargs["proxy_url"] == "http://p.corp:3128"
+    assert checked == [_HOST]
+    if bypassed:
+        assert kwargs["proxy_bypass_hosts"] == _HOST
+    else:
+        assert "proxy_bypass_hosts" not in kwargs
+
+
+@pytest.mark.parametrize(
+    "uri_host, env, expected_url",
+    [
+        pytest.param(
+            "https://example.cloud.databricks.com:8443",
+            {"HTTPS_PROXY": "http://p.corp:3128"},
+            "http://p.corp:3128",
+            id="uri-proxied",
+        ),
+        pytest.param(
+            "https://example.cloud.databricks.com:8443",
+            {
+                "HTTPS_PROXY": "http://p.corp:3128",
+                "NO_PROXY": "example.cloud.databricks.com",
+            },
+            "http://p.corp:3128",
+            id="uri-host-in-no-proxy-keeps-proxy",
+        ),
+        pytest.param(
+            "http://example.cloud.databricks.com",
+            {"HTTP_PROXY": "http://h.corp:3128", "HTTPS_PROXY": "http://p.corp:3128"},
+            "http://h.corp:3128",
+            id="uri-http-scheme",
+        ),
+    ],
+)
+def test_negotiate_proxy_kwargs_for_connection_uri_host(
+    monkeypatch, uri_host, env, expected_url
+):
+    """A ``_connection_uri`` host (``scheme://host:port``) is matched by its scheme
+    and bare hostname, like Thrift."""
+    for name in (
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(
+        kernel_client, "_kernel_session_accepts_kwarg", lambda name: True
+    )
+
+    kwargs = kernel_client._kernel_proxy_kwargs(uri_host, "negotiate")
+
+    assert kwargs.get("proxy_url") == expected_url
+
+
+def test_negotiate_proxy_with_old_kernel_fails_closed(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://p.corp:3128")
+    monkeypatch.delenv("ALL_PROXY", raising=False)
+    monkeypatch.delenv("all_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setattr(
+        kernel_client, "_kernel_session_accepts_kwarg", lambda name: False
+    )
+    with pytest.raises(NotSupportedError, match="newer databricks-sql-kernel"):
+        kernel_client._kernel_proxy_kwargs(_HOST, "negotiate")
+
+
+@pytest.mark.parametrize(
+    "header, expected",
+    [
+        pytest.param("Negotiate dG9r", b"tok", id="token"),
+        pytest.param(None, ValueError, id="no-header"),
+        pytest.param("Basic dG9r", ValueError, id="wrong-scheme"),
+        pytest.param(RuntimeError("No Kerberos credentials"), RuntimeError, id="gss"),
+    ],
+)
+def test_negotiate_proxy_token(monkeypatch, header, expected):
+    from databricks.sql.common import http_utils
+
+    calls = []
+
+    class FakeAuth:
+        def generate_request_header(self, response, host, is_preemptive=False):
+            calls.append((response, host, is_preemptive))
+            if isinstance(header, Exception):
+                raise header
+            return header
+
+    fake = types.ModuleType("requests_kerberos")
+    fake.HTTPKerberosAuth = FakeAuth  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "requests_kerberos", fake)
+    if isinstance(expected, bytes):
+        assert http_utils.negotiate_proxy_token("p.corp") == expected
+    else:
+        with pytest.raises(expected):
+            http_utils.negotiate_proxy_token("p.corp")
+    assert calls == [(None, "p.corp", True)]
+
+
+def test_negotiate_proxy_token_hides_spnego_token_logs(monkeypatch, caplog):
+    import logging
+
+    from databricks.sql.common import http_utils
+
+    fake = types.ModuleType("requests_kerberos")
+
+    class FakeAuth:
+        def generate_request_header(self, response, host, is_preemptive=False):
+            spnego_log = logging.getLogger("spnego._gss")
+            spnego_log.debug("GSSAPI step output: %s", "c2VjcmV0LXRva2Vu")
+            spnego_log.debug("other spnego detail")
+            return "Negotiate c2VjcmV0LXRva2Vu"
+
+    fake.HTTPKerberosAuth = FakeAuth  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "requests_kerberos", fake)
+    with caplog.at_level(logging.DEBUG):
+        assert http_utils.negotiate_proxy_token("p.corp") == b"secret-token"
+    assert "c2VjcmV0LXRva2Vu" not in caplog.text
+    assert "other spnego detail" in caplog.text
+
+
+def test_negotiate_proxy_token_requires_requests_kerberos(monkeypatch):
+    from databricks.sql.common import http_utils
+
+    monkeypatch.setitem(sys.modules, "requests_kerberos", None)
+    with pytest.raises(ImportError, match="requires the requests-kerberos package"):
+        http_utils.negotiate_proxy_token("p.corp")
 
 
 def test_open_session_passes_phase_7_telemetry_kwargs_to_kernel(monkeypatch):

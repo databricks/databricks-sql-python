@@ -1,5 +1,8 @@
 # Release History
 
+# Unreleased
+- Support `_proxy_auth_method="negotiate"` (Kerberos proxy authentication) on kernel connections. It requires the `requests-kerberos` package.
+
 # 4.11.0 (2026-12-09)
 - Upgrade Databricks SQL Kernel to 1.7.0, the first non-yanked kernel release on PyPI with support for `credentials_provider`, `_port`, `_connection_uri`, and `enable_query_result_lz4_compression` on kernel connections.
 - Allow compatible installed PyArrow versions to remain in place on NumPy 1.x environments, including DBR 15.4 and 16.4.

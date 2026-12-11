@@ -22,9 +22,12 @@ Phase 1 gaps documented in the integration design:
 
 from __future__ import annotations
 
+import functools
 import inspect
 import logging
 import threading
+import urllib.parse
+import urllib.request
 import uuid
 from typing import (
     Any,
@@ -53,6 +56,7 @@ from databricks.sql.backend.types import (
     CommandState,
     SessionId,
 )
+from databricks.sql.common.http_utils import detect_proxy, negotiate_proxy_token
 from databricks.sql.exc import (
     InterfaceError,
     NotSupportedError,
@@ -238,6 +242,59 @@ def _kernel_geospatial_kwargs(value: bool) -> Dict[str, bool]:
     return {"enable_geospatial_support": value}
 
 
+def _kernel_proxy_kwargs(host: str, proxy_auth_method: Optional[str]) -> Dict[str, Any]:
+    """Build the kernel proxy kwargs for ``_proxy_auth_method="negotiate"``.
+
+    The proxy is looked up with ``getproxies()`` by scheme, with the bypass
+    check skipped; unlike Thrift, ``ALL_PROXY`` is used when no
+    scheme-specific proxy is set. The kernel applies ``NO_PROXY`` per
+    request, so CloudFetch downloads from a bypassed host still reach the
+    proxy with a token while the workspace host itself bypasses it. When a
+    proxy applies, the kernel gets its URL, the ``NO_PROXY`` list (plus the
+    workspace host when ``proxy_bypass()`` matches it, as on Thrift, so the
+    macOS and Windows system lists cover it) and a callable that creates a
+    fresh token for ``HTTP@<proxy host>``. The kernel calls it for every new
+    proxy connection and fails that connection if it raises. No proxy,
+    unset, empty and ``basic`` pass nothing, so the kernel keeps its
+    environment-proxy behavior. Any other value raises ``ValueError`` once a
+    proxy is found, as on Thrift.
+    """
+    if not proxy_auth_method or proxy_auth_method == "basic":
+        return {}
+    # A ``_connection_uri`` host is ``scheme://host[:port]``; look the proxy up by
+    # its scheme and bare hostname, as Thrift does.
+    target = urllib.parse.urlsplit(host if "://" in host else f"https://{host}")
+    proxy = detect_proxy(target.scheme, target.hostname, skip_bypass=True)
+    if not proxy:
+        # With only ALL_PROXY set the kernel still uses it.
+        proxy = urllib.request.getproxies().get("all")
+    if not proxy:
+        return {}
+    if proxy_auth_method != "negotiate":
+        raise ValueError(f"Unsupported proxy_auth_method: {proxy_auth_method}")
+    if not _kernel_session_accepts_kwarg("proxy_negotiate_token"):
+        raise NotSupportedError(
+            "_proxy_auth_method='negotiate' requires a newer databricks-sql-kernel "
+            "wheel that supports Negotiate proxy authentication."
+        )
+    parsed = urllib.parse.urlparse(proxy)
+    # Negotiate replaces Basic, so drop any user:password@ from the URL.
+    kwargs: Dict[str, Any] = {
+        "proxy_url": parsed._replace(netloc=parsed.netloc.rpartition("@")[2]).geturl(),
+        "proxy_negotiate_token": functools.partial(
+            negotiate_proxy_token, parsed.hostname
+        ),
+    }
+    bypass = urllib.request.getproxies().get("no")
+    # A macOS or Windows system proxy brings no "no" entry, so add the
+    # workspace host when the system bypass list matches it, as Thrift does.
+    if target.hostname and urllib.request.proxy_bypass(target.hostname):
+        bypass = f"{bypass},{target.hostname}" if bypass else target.hostname
+    if bypass:
+        kwargs["proxy_bypass_hosts"] = bypass
+    return kwargs
+
+
 def _validate_telemetry_flush_interval_ms(value: Any) -> None:
     # PyO3 would accept True as 1ms and report other bad values without
     # naming the option, so reject them before the kernel sees them.
@@ -365,6 +422,8 @@ class KernelDatabricksClient(DatabricksClient):
         # Kernel telemetry phase 7 adds binding/runtime identity and
         # telemetry config kwargs directly to ``databricks_sql_kernel.Session``.
         self._telemetry_options = kwargs.get("telemetry_options") or {}
+        # Only "negotiate" changes the kernel's proxy handling.
+        self._proxy_auth_method = kwargs.get("proxy_auth_method")
         _validate_telemetry_flush_interval_ms(
             self._telemetry_options.get("telemetry_flush_interval_ms")
         )
@@ -475,6 +534,11 @@ class KernelDatabricksClient(DatabricksClient):
         # token's in-process lifetime as short as possible.
         auth_kwargs: Dict[str, Any] = {}
         tls_kwargs: Dict[str, Any] = {}
+        # Built outside the try so an unsupported ``_proxy_auth_method`` raises
+        # a plain ``ValueError``, as on Thrift, rather than an OperationalError.
+        proxy_kwargs = _kernel_proxy_kwargs(
+            self._server_hostname, self._proxy_auth_method
+        )
         try:
             auth_kwargs = kernel_auth_kwargs(
                 self._auth_provider,
@@ -557,6 +621,7 @@ class KernelDatabricksClient(DatabricksClient):
                 **port_kwargs,
                 **max_connections_kwargs,
                 **http_headers_kwargs,
+                **proxy_kwargs,
             )
         except Exception as exc:
             raise _wrap_kernel_exception("open_session", exc) from exc

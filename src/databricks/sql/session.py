@@ -392,6 +392,7 @@ class Session:
                 ),
                 telemetry_options=kernel_telemetry_options,
                 escape_catalog_name=kwargs.get("escape_catalog_name", False),
+                proxy_auth_method=kwargs.get("_proxy_auth_method"),
             )
 
         # These reference the lazily-resolved module attributes defined via
