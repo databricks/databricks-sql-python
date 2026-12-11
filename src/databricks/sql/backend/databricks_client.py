@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Dict, List, Optional, Any, Union, TYPE_CHECKING
+from typing import BinaryIO, Dict, List, Optional, Any, Union, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from databricks.sql.client import Cursor
@@ -90,6 +90,7 @@ class DatabricksClient(ABC):
         enforce_embedded_schema_correctness: bool,
         row_limit: Optional[int] = None,
         query_tags: Optional[Dict[str, Optional[str]]] = None,
+        input_stream: Optional[BinaryIO] = None,
     ) -> Union[ResultSet, None]:
         """
         Executes a SQL command or query within the specified session.
@@ -110,6 +111,8 @@ class DatabricksClient(ABC):
             enforce_embedded_schema_correctness: Whether to enforce schema correctness
             row_limit: Maximum number of rows in the response.
             query_tags: Optional dictionary of query tags to apply for this query only.
+            input_stream: The content a ``PUT '__input_stream__'`` uploads, for a
+                backend that runs Volume transfers inside execute.
 
         Returns:
             If async_op is False, returns a ResultSet object containing the
