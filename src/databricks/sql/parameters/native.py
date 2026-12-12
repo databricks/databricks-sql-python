@@ -600,6 +600,13 @@ class DecimalParameter(DbsqlParameterBase):
         If set, `scale` and `precision` must both be set. If neither is set, the value
         will be casted to the smallest possible DECIMAL type that can contain it.
 
+        These argument names are the reverse of SQL's `DECIMAL(precision, scale)` naming:
+        here `scale` is the total number of digits and `precision` is the number of digits
+        after the decimal point, and the bound type is rendered as `DECIMAL(scale, precision)`.
+        For example, `DecimalParameter(value, scale=4, precision=2)` binds `DECIMAL(4,2)`.
+        The names are kept for backward compatibility; changing them, or swapping how they
+        are rendered, would be a public API change for existing callers.
+
         :value:
             The value to bind for this parameter. This will be casted to a DECIMAL.
         :name:
