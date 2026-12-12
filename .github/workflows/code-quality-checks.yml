@@ -184,9 +184,11 @@ jobs:
           sudo apt-get install -y libkrb5-dev
 
       # --- Fork path: restore prewarmed kernel venv, run offline ------------
-      # NOTE: the [kernel] extra pulls databricks-sql-kernel, the one PRIVATE
-      # (JFrog-only) package. Baking it into the warmed venv is precisely what
-      # lets a fork exercise the kernel routing without any JFrog credential.
+      # NOTE: the [kernel] extra pulls the published databricks-sql-kernel
+      # wheel from PyPI, which protected runners reach only through the JFrog
+      # proxy. Baking it into the warmed venv is precisely what lets a fork
+      # exercise the kernel routing without any JFrog credential. KERNEL_REV
+      # does not affect this job; it only pins kernel-e2e.yml's source build.
       - name: Restore prewarmed dependencies
         id: deps
         uses: ./.github/actions/restore-deps
