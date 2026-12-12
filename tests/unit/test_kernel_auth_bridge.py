@@ -21,7 +21,7 @@ Tests verify:
 
 from __future__ import annotations
 
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -35,10 +35,13 @@ from databricks.sql.auth.auth import (
     PYSQL_OAUTH_CLIENT_ID,
     PYSQL_OAUTH_SCOPES,
     PYSQL_OAUTH_REDIRECT_PORT_RANGE,
+    get_python_sql_connector_auth_provider,
 )
 from databricks.sql.auth.authenticators import (
     AccessTokenAuthProvider,
     AuthProvider,
+    CredentialsProvider,
+    DatabricksOAuthProvider,
 )
 from databricks.sql.backend.kernel.auth_bridge import (
     _extract_bearer_token,
@@ -404,6 +407,18 @@ class TestKernelOAuthU2M:
     on the kernel path: the kernel runs the in-house workspace-federated flow
     (which Azure workspaces support), not Thrift's direct-Entra flow — see
     ``test_azure_oauth_maps_to_in_house_u2m`` (PECOBLR-4120)."""
+
+    @pytest.mark.parametrize("u2m_auth_type", ["databricks-oauth", "azure-oauth"])
+    def test_pat_takes_precedence_over_explicit_u2m_auth_type(self, u2m_auth_type):
+        # Pins current kernel behavior, which differs from Thrift: there the
+        # U2M auth_type wins over access_token (see test_auth.py
+        # TestAuthProviderPrecedence). The divergence is undocumented, so
+        # changing either side should be a deliberate parity decision.
+        kwargs = kernel_auth_kwargs(
+            AccessTokenAuthProvider("dapi-xyz"),
+            {"auth_type": u2m_auth_type},
+        )
+        assert kwargs == {"auth_type": "pat", "access_token": "dapi-xyz"}
 
     def test_bare_databricks_oauth_forwards_full_python_bundle(self):
         # No overrides → forward the databricks-sql-python bundle in full
@@ -847,7 +862,11 @@ class TestKernelAzureSpM2M:
 
 
 def _thrift_chain(header_factory):
-    """The provider chain Thrift builds for ``credentials_provider``."""
+    """A hand-built copy of the provider chain Thrift builds for
+    ``credentials_provider``: it always emits ``header_factory``'s headers, no
+    matter which other auth kwargs are set. So tests using it pin only the
+    bridge's own ordering. That the real builder lets the provider win is
+    pinned by ``test_provider_wins_in_real_thrift_chain``."""
     from databricks.sql.auth.authenticators import ExternalAuthProvider
     from databricks.sql.auth.token_federation import TokenFederationProvider
 
@@ -894,6 +913,55 @@ class TestKernelCredentialsProvider:
 
         # Federation runs in the connector's chain, so nothing else is
         # forwarded (no PAT snapshot, no kernel-side federation client id).
+        assert set(kwargs) == {"auth_type", "header_provider"}
+        assert kwargs["auth_type"] == "external"
+        assert kwargs["header_provider"]() == {"Authorization": "Bearer prov#1"}
+
+    @pytest.mark.parametrize(
+        "extra_options",
+        [
+            pytest.param({"access_token": "pat#1"}, id="with-access-token"),
+            pytest.param({"auth_type": "databricks-oauth"}, id="with-u2m"),
+            pytest.param({"auth_type": "azure-oauth"}, id="with-azure-u2m"),
+            pytest.param(
+                {"access_token": "pat#1", "auth_type": "databricks-oauth"},
+                id="with-access-token-and-u2m",
+            ),
+            pytest.param(
+                {
+                    "auth_type": "azure-sp-m2m",
+                    "azure_client_id": "azure-sp",
+                    "azure_client_secret": "azure-secret",
+                    # Keeps a reordered Azure branch from discovering the tenant.
+                    "azure_tenant_id": "tenant-123",
+                },
+                id="with-azure-sp-m2m",
+            ),
+        ],
+    )
+    def test_provider_wins_in_real_thrift_chain(self, extra_options):
+        # Session builds the chain with get_python_sql_connector_auth_provider
+        # and every connect() kwarg, ambient access_token / auth_type included.
+        # Building it the same way here (instead of with _thrift_chain) means a
+        # reordering in auth.get_auth_provider that lets one of them beat the
+        # provider fails this test.
+        class _Provider(CredentialsProvider):
+            def auth_type(self):
+                return "custom"
+
+            def __call__(self, *args, **kwargs):
+                return lambda: {"Authorization": "Bearer prov#1"}
+
+        connect_kwargs = dict(extra_options, credentials_provider=_Provider())
+        # A reordered U2M branch fails the assertions below instead of
+        # starting a browser flow.
+        with patch.object(DatabricksOAuthProvider, "_initial_get_token"):
+            chain = get_python_sql_connector_auth_provider(
+                "example.cloud.databricks.com", Mock(), **connect_kwargs
+            )
+
+        kwargs = kernel_auth_kwargs(chain, connect_kwargs)
+
         assert set(kwargs) == {"auth_type", "header_provider"}
         assert kwargs["auth_type"] == "external"
         assert kwargs["header_provider"]() == {"Authorization": "Bearer prov#1"}
