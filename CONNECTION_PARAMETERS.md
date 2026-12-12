@@ -220,18 +220,17 @@ are forwarded when supported by the installed kernel binding.
 
 ### Supported on Thrift, missing / ignored on Kernel
 
-1. Custom `credentials_provider` (rejected on the kernel path).
-2. `experimental_oauth_persistence` (custom OAuth token store).
-3. TLS-client-cert *authentication* (`_use_cert_as_auth`) — note the TLS
+1. `experimental_oauth_persistence` (custom OAuth token store).
+2. TLS-client-cert *authentication* (`_use_cert_as_auth`) — note the TLS
    *transport* options (`_tls_*`) themselves **are** honored on both backends.
-4. Arrow-native rendering for `_use_arrow_native_decimals` /
+3. Arrow-native rendering for `_use_arrow_native_decimals` /
    `_use_arrow_native_timestamps` (complex types **are** forwarded).
-5. `staging_allowed_local_path` (Volume `PUT`/`GET`).
-6. Retry fine-tuning beyond the four forwarded knobs: `_retry_delay_default`,
+4. `staging_allowed_local_path` (Volume `PUT`/`GET`).
+5. Retry fine-tuning beyond the four forwarded knobs: `_retry_delay_default`,
    `_retry_dangerous_codes`, `_respect_server_retry_after_header`,
    `_retry_max_redirects`, `_enable_v3_retries`.
-7. `force_enable_telemetry`.
-8. `_pool_connections` and `_proxy_auth_method` do not configure the
+6. `force_enable_telemetry`.
+7. `_pool_connections` and `_proxy_auth_method` do not configure the
     kernel-owned network stack.
 
 ### Supported on Kernel, missing / ignored on Thrift
@@ -250,6 +249,11 @@ are forwarded when supported by the installed kernel binding.
 - **Authentication default**: a credential-less Thrift connection defaults to
   Databricks OAuth U2M. Kernel requires an explicit U2M `auth_type` or another
   supported credential flow.
+- **Custom `credentials_provider`**: works on both backends. On Kernel,
+  combining it with `oauth_client_secret` or `oauth_jwt_key_file` raises
+  `NotSupportedError` (Thrift ignores those options). It also needs a
+  `databricks-sql-kernel` wheel that accepts a header provider (1.7.0, the
+  declared minimum, or later); an older wheel raises `NotSupportedError`.
 - **Connection pooling / proxy**: `_pool_connections` configures only the
   shared Python client and `_proxy_auth_method` is not forwarded to Kernel.
   `_pool_maxsize` also configures the kernel's Rust HTTP pool when positive and

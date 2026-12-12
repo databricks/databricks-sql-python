@@ -180,8 +180,11 @@ class Connection:
                 ``pip install 'databricks-sql-connector[kernel]'``.
                 Needs Python >= 3.10; on older interpreters the extra
                 is a no-op and ``use_kernel=True`` raises a clear
-                ``ImportError``. Supports PAT, OAuth M2M, and OAuth
-                U2M auth, and native (positional and named) parameter
+                ``ImportError``. Supports PAT, OAuth M2M, OAuth U2M,
+                Azure service-principal M2M, and custom
+                ``credentials_provider`` auth (see the Authentication
+                section of CONNECTION_PARAMETERS.md for the per-backend
+                matrix), and native (positional and named) parameter
                 binding. Mutually exclusive with ``use_sea``.
 
                 Telemetry note: on the kernel path telemetry is
