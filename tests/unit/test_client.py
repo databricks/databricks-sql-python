@@ -739,30 +739,57 @@ class ClientTestSuite(unittest.TestCase):
         self.assertEqual(instance.close_session.call_count, 0)
         cursor.close()
 
-    @patch("%s.backend.types.ExecuteResponse" % PACKAGE_NAME)
     @patch("%s.client.Cursor._handle_staging_operation" % PACKAGE_NAME)
     @patch("%s.session.ThriftDatabricksClient" % PACKAGE_NAME)
     def test_staging_operation_response_is_handled(
         self,
         mock_client_class,
         mock_handle_staging_operation,
-        mock_execute_response,
     ):
-        # If server sets ExecuteResponse.is_staging_operation True then _handle_staging_operation should be called
-
-        ThriftDatabricksClientMockFactory.apply_property_to_mock(
-            mock_execute_response, is_staging_operation=True
-        )
+        # If the result set has is_staging_operation True, execute() must call
+        # _handle_staging_operation with the connection's staging_allowed_local_path.
         mock_client = mock_client_class.return_value
         mock_client.execute_command.return_value = Mock(is_staging_operation=True)
-        mock_client_class.return_value = mock_client
 
-        connection = databricks.sql.connect(**self.DUMMY_CONNECTION_ARGS)
+        connection = databricks.sql.connect(
+            **self.DUMMY_CONNECTION_ARGS, staging_allowed_local_path="/tmp/allowed"
+        )
         cursor = connection.cursor()
         cursor.execute("Text of some staging operation command;")
         connection.close()
 
-        mock_handle_staging_operation.call_count == 1
+        mock_handle_staging_operation.assert_called_once_with(
+            staging_allowed_local_path="/tmp/allowed", input_stream=None
+        )
+
+    def test_async_staging_operation_response_is_handled(self):
+        """get_async_execution_result must call _handle_staging_operation with the
+        connection's staging_allowed_local_path when the result set is a staging
+        operation, and must not call it otherwise."""
+        for is_staging_operation in (True, False):
+            with self.subTest(is_staging_operation=is_staging_operation):
+                result_set = Mock(
+                    is_staging_operation=is_staging_operation, num_modified_rows=None
+                )
+                backend = ThriftDatabricksClientMockFactory.new()
+                backend.get_execution_result.return_value = result_set
+                backend.get_query_state.return_value = CommandState.SUCCEEDED
+                connection = Mock(staging_allowed_local_path="/tmp/allowed")
+                cursor = client.Cursor(connection=connection, backend=backend)
+
+                cursor.execute_async("Text of some staging operation command;")
+                cursor.active_command_id = Mock(spec=CommandId)
+                with patch.object(cursor, "_handle_staging_operation") as mock_handle:
+                    self.assertIs(cursor.get_async_execution_result(), cursor)
+
+                self.assertIs(cursor.active_result_set, result_set)
+                if is_staging_operation:
+                    # The async path passes no input_stream today; pin that shape.
+                    mock_handle.assert_called_once_with(
+                        staging_allowed_local_path="/tmp/allowed"
+                    )
+                else:
+                    mock_handle.assert_not_called()
 
     @patch(
         "%s.session.ThriftDatabricksClient" % PACKAGE_NAME,
