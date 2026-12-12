@@ -777,11 +777,16 @@ def test_parameterized_query_decimal(conn):
 
     Uses the connector's auto-inference path
     (`calculate_decimal_cast_string`) to derive precision/scale
-    from the value; the explicit-arg path
-    (`DecimalParameter(v, scale=, precision=)`) has a pre-existing
-    bug in this branch where the format-args are passed
-    `(scale, precision)` instead of `(precision, scale)` — out of
-    scope for this PR.
+    from the value. The explicit-arg path
+    (`DecimalParameter(v, scale=, precision=)`) is not exercised
+    here. Its documented contract names the arguments the reverse
+    of SQL: `scale` is the total digit count and `precision` the
+    fractional digit count, so it renders
+    `DECIMAL(scale, precision)` (e.g. `scale=4, precision=2` binds
+    `DECIMAL(4,2)`, as in examples/parameters.py). That mapping is
+    intentional and pinned by tests/unit/test_parameters.py;
+    renaming or swapping the arguments would be a public-API
+    change, not a bug fix.
     """
     import decimal
     from databricks.sql.parameters.native import DecimalParameter

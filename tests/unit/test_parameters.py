@@ -107,6 +107,31 @@ def test_calculate_decimal_cast_string(value, expected):
     assert p._cast_expr() == expected
 
 
+@pytest.mark.parametrize(
+    "value,scale,precision,expected",
+    (
+        # Mirrors examples/parameters.py example 4 (inference would give DECIMAL(6,4)).
+        (Decimal("12.3456"), 4, 2, "DECIMAL(4,2)"),
+        # Inference would give DECIMAL(6,2); explicit arguments must win.
+        (Decimal("1234.56"), 10, 3, "DECIMAL(10,3)"),
+    ),
+)
+def test_explicit_decimal_scale_and_precision(value, scale, precision, expected):
+    """Pins the documented DecimalParameter contract: `scale` is the total number of
+    digits and `precision` the digits after the decimal point (the reverse of SQL's
+    naming), so the bound type renders as DECIMAL(scale, precision). Swapping the
+    format arguments would be a public API change, not a bug fix."""
+    p = DecimalParameter(value, scale=scale, precision=precision)
+    assert p._cast_expr() == expected
+    assert p.as_tspark_param(named=False).type == expected
+
+
+@pytest.mark.parametrize("kwargs", ({"scale": 4}, {"precision": 2}))
+def test_decimal_requires_both_or_neither_scale_and_precision(kwargs):
+    with pytest.raises(ValueError, match="both or none of scale and precision"):
+        DecimalParameter(Decimal("12.3456"), **kwargs)
+
+
 class Primitive(Enum):
     """These are the inferrable types. This Enum is used for parametrized tests."""
 
