@@ -11,6 +11,7 @@ import unittest
 from decimal import Decimal
 from unittest.mock import Mock
 
+import numpy
 import pandas
 import pytest
 
@@ -456,6 +457,95 @@ class TestConvertArrowTablePandasCompat(unittest.TestCase):
         self.assertEqual(rows[0].name, "a")
         self.assertEqual(rows[1].id, 2)
         self.assertEqual(rows[1].name, "b")
+
+
+def _python_type_cases():
+    """(column, Arrow type, non-NULL value, type with pandas, type with disable_pandas).
+
+    A function rather than a constant so this module still imports without pyarrow.
+    """
+    return [
+        ("tinyint", pa.int8(), 127, int, int),
+        ("smallint", pa.int16(), 32767, int, int),
+        ("int", pa.int32(), 2**31 - 1, int, int),
+        # Above 2**53, so the value changes too if the column goes through float64.
+        ("bigint", pa.int64(), 2**53 + 1, int, int),
+        ("uint8", pa.uint8(), 255, int, int),
+        ("uint16", pa.uint16(), 65535, int, int),
+        ("uint32", pa.uint32(), 2**32 - 1, int, int),
+        ("uint64", pa.uint64(), 2**53 + 1, int, int),
+        # Exactly representable values only; NaN is left out on purpose.
+        ("float", pa.float32(), 1.5, float, float),
+        ("double", pa.float64(), 2.5, float, float),
+        ("boolean", pa.bool_(), True, bool, bool),
+        ("string", pa.string(), "hello", str, str),
+        ("large_string", pa.large_string(), "hello", str, str),
+        ("binary", pa.binary(), b"hello", bytes, bytes),
+        ("decimal", pa.decimal128(5, 2), Decimal("1.23"), Decimal, Decimal),
+        ("date", pa.date32(), datetime.date(2024, 1, 1), datetime.date, datetime.date),
+        (
+            "timestamp",
+            pa.timestamp("us"),
+            datetime.datetime(2024, 1, 1, 12, 30, 45, 123456),
+            datetime.datetime,
+            datetime.datetime,
+        ),
+        # The two paths differ for ARRAY; each path's own type is pinned.
+        ("array", pa.list_(pa.int64()), [1, 2, 3], numpy.ndarray, list),
+        (
+            "struct",
+            pa.struct([("x", pa.int64()), ("y", pa.string())]),
+            {"x": 1, "y": "a"},
+            dict,
+            dict,
+        ),
+        ("map", pa.map_(pa.string(), pa.int64()), [("k", 1)], list, list),
+    ]
+
+
+@pytest.mark.skipif(pa is None, reason="PyArrow is not installed")
+@pytest.mark.parametrize(
+    "disable_pandas", [False, True], ids=["pandas", "disable_pandas"]
+)
+def test_convert_arrow_table_returns_documented_python_types(disable_pandas):
+    """Pin the exact Python type of every value _convert_arrow_table returns.
+
+    The tests above compare with ==, which also passes for 1.0 == 1,
+    list(ndarray) == list and pandas.Timestamp == datetime. This one checks
+    type(value) is expected. Each column has a value and then a NULL, because a
+    NULL is what makes pandas turn an integer column into float64 without the
+    nullable dtype mapping. Thrift, SEA and kernel result sets all share this
+    conversion.
+    """
+    cases = _python_type_cases()
+    table = pa.table(
+        {
+            name: pa.array([value, None], type=arrow_type)
+            for name, arrow_type, value, _, _ in cases
+        }
+    )
+    description = [(name, None, None, None, None, None, None) for name, *_ in cases]
+    rs = _make_result_set(description, disable_pandas=disable_pandas)
+
+    rows = rs._convert_arrow_table(table)
+
+    assert len(rows) == 2
+    mismatches = []
+    for i, (name, _, expected_value, pandas_type, no_pandas_type) in enumerate(cases):
+        expected_type = no_pandas_type if disable_pandas else pandas_type
+        value, null_value = rows[0][i], rows[1][i]
+        if type(value) is not expected_type:
+            mismatches.append(
+                f"{name}: expected {expected_type.__name__}, "
+                f"got {type(value).__name__} ({value!r})"
+            )
+        else:
+            actual = value.tolist() if isinstance(value, numpy.ndarray) else value
+            if actual != expected_value:
+                mismatches.append(f"{name}: expected {expected_value!r}, got {value!r}")
+        if null_value is not None:
+            mismatches.append(f"{name}: expected None for NULL, got {null_value!r}")
+    assert not mismatches, "\n".join(mismatches)
 
 
 if __name__ == "__main__":
