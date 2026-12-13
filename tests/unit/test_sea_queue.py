@@ -7,8 +7,14 @@ whether attachment is set.
 """
 
 import pytest
-from unittest.mock import Mock, patch, MagicMock
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import ANY, Mock, patch, MagicMock, create_autospec
 
+from databricks.sql.cloudfetch.download_manager import ResultFileDownloadManager
+from databricks.sql.cloudfetch.downloader import ResultSetDownloadHandler
+from databricks.sql.common.http import HttpMethod
+from databricks.sql.common.unified_http_client import UnifiedHttpClient
 from databricks.sql.backend.sea.queue import (
     JsonQueue,
     LinkFetcher,
@@ -733,3 +739,60 @@ class TestLinkFetcher:
         fetcher, _backend, _dm = self._create_fetcher([link0], total_chunk_count=1)
 
         assert fetcher.get_chunk_link(10) is None
+
+    def test_link_http_headers_reach_download_request(self):
+        """ExternalLink.http_headers end up as the headers of the CloudFetch GET.
+
+        Runs the real path from the SEA link (LinkFetcher conversion to a
+        TSparkArrowResultLink) through ResultFileDownloadManager and
+        ResultSetDownloadHandler. Only the HTTP client is faked, autospecced
+        from UnifiedHttpClient so the call is checked against its real signature.
+        """
+        data = b"arrow-file-bytes"
+        link = ExternalLink(
+            external_link="https://storage.example.com/results/chunk-0?sig=abc",
+            expiration=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+            chunk_index=0,
+            byte_count=len(data),
+            row_count=3,
+            row_offset=0,
+            http_headers={"x-test-header": "sea-value"},
+        )
+        http_client = create_autospec(UnifiedHttpClient, instance=True)
+        response = SimpleNamespace(status=200, data=data)
+        http_client.request_context.return_value.__enter__.return_value = response
+
+        download_manager = ResultFileDownloadManager(
+            links=[],
+            max_download_threads=1,
+            lz4_compressed=False,
+            ssl_options=SSLOptions(),
+            session_id_hex=None,
+            statement_id="statement-123",
+            chunk_id=0,
+            http_client=http_client,
+        )
+        LinkFetcher(
+            download_manager=download_manager,
+            backend=Mock(),
+            statement_id="statement-123",
+            initial_links=[link],
+            total_chunk_count=1,
+        )
+
+        # The speed metric divides by the download duration, which an
+        # in-memory response can make zero.
+        with patch.object(ResultSetDownloadHandler, "_log_download_metrics"):
+            try:
+                downloaded = download_manager.get_next_downloaded_file(0)
+            finally:
+                download_manager._shutdown_manager()
+
+        assert downloaded.file_bytes == data
+        # The timeout is covered in test_downloader.
+        http_client.request_context.assert_called_once_with(
+            method=HttpMethod.GET,
+            url=link.external_link,
+            timeout=ANY,
+            headers={"x-test-header": "sea-value"},
+        )
