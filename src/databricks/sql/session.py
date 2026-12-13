@@ -392,6 +392,7 @@ class Session:
                 ),
                 telemetry_options=kernel_telemetry_options,
                 escape_catalog_name=kwargs.get("escape_catalog_name", False),
+                staging_allowed_local_path=kwargs.get("staging_allowed_local_path"),
             )
 
         # These reference the lazily-resolved module attributes defined via
