@@ -433,7 +433,7 @@ class ClientTestSuite(unittest.TestCase):
                     self.assertEqual(v, call_args[k])
 
     def test_cancel_command_calls_the_backend(self):
-        mock_thrift_backend = Mock()
+        mock_thrift_backend = Mock(spec=["cancel_command"])
         cursor = client.Cursor(Mock(), mock_thrift_backend)
         mock_command_id = Mock()
         cursor.active_command_id = mock_command_id
@@ -471,6 +471,19 @@ class ClientTestSuite(unittest.TestCase):
         backend.cancel_running_cursor.assert_called_once_with(cursor)
         self.assertFalse(backend.cancel_command.called)
         self.assertFalse(logger_instance.warning.called)
+
+    def test_cancel_prefers_running_statement_over_previous_command_id(self):
+        """A reused cursor keeps its previous statement's id while a
+        blocking execute() runs, so cancel() must reach the running
+        statement first."""
+        backend = Mock(spec=["cancel_command", "cancel_running_cursor"])
+        backend.cancel_running_cursor.return_value = True
+        cursor = client.Cursor(Mock(), backend)
+        cursor.active_command_id = Mock()
+        cursor.cancel()
+
+        backend.cancel_running_cursor.assert_called_once_with(cursor)
+        self.assertFalse(backend.cancel_command.called)
 
     @patch("databricks.sql.client.logger")
     def test_cancel_warns_when_hook_finds_nothing_in_flight(self, logger_instance):
