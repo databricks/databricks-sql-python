@@ -226,11 +226,10 @@ are forwarded when supported by the installed kernel binding.
    *transport* options (`_tls_*`) themselves **are** honored on both backends.
 4. Arrow-native rendering for `_use_arrow_native_decimals` /
    `_use_arrow_native_timestamps` (complex types **are** forwarded).
-5. `staging_allowed_local_path` (Volume `PUT`/`GET`).
-6. Thrift-only retry knobs `_retry_delay_default` and `_enable_v3_retries`
+5. Thrift-only retry knobs `_retry_delay_default` and `_enable_v3_retries`
    (a warning is logged when either is set on the kernel path).
-7. `force_enable_telemetry`.
-8. `_pool_connections` and `_proxy_auth_method` do not configure the
+6. `force_enable_telemetry`.
+7. `_pool_connections` and `_proxy_auth_method` do not configure the
    kernel-owned network stack.
 
 ### Supported on Kernel, missing / ignored on Thrift
