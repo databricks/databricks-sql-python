@@ -1,6 +1,7 @@
 # Release History
 
 # Unreleased
+- Support Volume `PUT`, `GET` and `REMOVE` on kernel connections (`use_kernel=True`), including `input_stream` uploads. Local paths must be within `staging_allowed_local_path`.
 - Support `_tls_client_cert_key_password` on kernel connections (`use_kernel=True`) for an encrypted PKCS#8 client key, as Thrift does. Requires a databricks-sql-kernel release newer than 1.5.0.
 
 # 4.11.0 (2026-12-09)
