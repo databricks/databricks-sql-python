@@ -531,6 +531,8 @@ class KernelDatabricksClient(DatabricksClient):
                 **volume_kwargs,
                 **http_headers_kwargs,
             )
+        except (TypeError, ValueError) as exc:
+            raise _wrap_kernel_exception("open_session", exc) from None
         except Exception as exc:
             raise _wrap_kernel_exception("open_session", exc) from exc
         finally:
@@ -584,6 +586,8 @@ class KernelDatabricksClient(DatabricksClient):
         # instead of bubbling raw from the boundary.
         try:
             session_id = SessionId.from_sea_session_id(self._kernel_session.session_id)
+        except (TypeError, ValueError) as exc:
+            raise _wrap_kernel_exception("open_session", exc) from None
         except Exception as exc:
             raise _wrap_kernel_exception("open_session", exc) from exc
         self._session_id = session_id

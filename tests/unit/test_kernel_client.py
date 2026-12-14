@@ -17,6 +17,7 @@ import errno
 import io
 import sys
 import threading
+import traceback
 import types
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
@@ -3069,6 +3070,26 @@ class TestKernelTlsKwargs:
         ):
             client.open_session(session_configuration=None, catalog=None, schema=None)
         assert client._ssl_options.tls_client_cert_key_password is None
+
+    def test_open_session_type_error_traceback_omits_client_key_password(
+        self, tmp_path, monkeypatch
+    ):
+        def fail_session(**kwargs):
+            raise TypeError(
+                f"invalid client key password: {kwargs['tls_client_key_password']}"
+            )
+
+        monkeypatch.setattr(kernel_client._kernel, "Session", fail_session)
+        client = self._mtls_client(tmp_path)
+        with pytest.raises(OperationalError) as exc_info:
+            client.open_session(session_configuration=None, catalog=None, schema=None)
+
+        formatted = "".join(
+            traceback.format_exception(
+                type(exc_info.value), exc_info.value, exc_info.value.__traceback__
+            )
+        )
+        assert "hunter2" not in formatted
 
     def test_open_session_scrubs_http_client_copy_of_client_key_password(
         self, tmp_path, monkeypatch
