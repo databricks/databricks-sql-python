@@ -685,7 +685,7 @@ class ThriftDatabricksClient(DatabricksClient):
     ):
         if get_operations_resp.operationState == ttypes.TOperationState.ERROR_STATE:
             if get_operations_resp.displayMessage:
-                raise ServerOperationError(
+                err = ServerOperationError(
                     get_operations_resp.displayMessage,
                     {
                         "operation-id": op_handle
@@ -694,8 +694,12 @@ class ThriftDatabricksClient(DatabricksClient):
                     },
                     host_url=self._host,
                 )
+                # Forward the operation-level SQLSTATE, mirroring the kernel
+                # backend; None when the payload carries none (never invent one).
+                err.sql_state = get_operations_resp.sqlState
+                raise err
             else:
-                raise ServerOperationError(
+                err = ServerOperationError(
                     get_operations_resp.errorMessage,
                     {
                         "operation-id": op_handle
@@ -704,6 +708,8 @@ class ThriftDatabricksClient(DatabricksClient):
                     },
                     host_url=self._host,
                 )
+                err.sql_state = get_operations_resp.sqlState
+                raise err
         elif get_operations_resp.operationState == ttypes.TOperationState.CLOSED_STATE:
             raise DatabaseError(
                 "Command {} unexpectedly closed server side".format(
