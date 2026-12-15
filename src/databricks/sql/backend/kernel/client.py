@@ -982,7 +982,10 @@ class KernelDatabricksClient(DatabricksClient):
             # BaseException`` from the ``from`` clause.
             if isinstance(failure, BaseException):
                 raise _wrap_kernel_exception("get_query_state", failure) from failure
-            raise _wrap_kernel_exception("get_query_state", Exception(repr(failure)))
+            # Keep the server's failure detail as the cause; the wrapped
+            # message itself stays generic.
+            detail = Exception(repr(failure))
+            raise _wrap_kernel_exception("get_query_state", detail) from detail
         return _STATE_TO_COMMAND_STATE.get(state, CommandState.FAILED)
 
     def get_execution_result(

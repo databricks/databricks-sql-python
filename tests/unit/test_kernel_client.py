@@ -1863,9 +1863,11 @@ def test_get_query_state_handles_non_baseexception_failure():
     _attach_returns(c, status=("Failed", {"code": "Internal", "msg": "weird"}))
     cid = CommandId.from_sea_statement_id("xyz")
     # Must surface as a PEP 249 exception (OperationalError via the
-    # wrap helper's fallback path), not TypeError.
-    with pytest.raises(OperationalError):
+    # wrap helper's fallback path), not TypeError, with the server's
+    # failure detail kept as the cause.
+    with pytest.raises(OperationalError) as excinfo:
         c.get_query_state(cid)
+    assert "weird" in str(excinfo.value.__cause__)
 
 
 def test_get_query_state_returns_state_when_no_failure():
