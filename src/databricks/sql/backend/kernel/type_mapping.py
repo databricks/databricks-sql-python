@@ -73,6 +73,8 @@ def _arrow_type_to_dbapi_string(arrow_type: pyarrow.DataType) -> str:
         return SqlType.DATE
     if pyarrow.types.is_timestamp(arrow_type):
         return SqlType.TIMESTAMP
+    if pyarrow.types.is_time32(arrow_type) or pyarrow.types.is_time64(arrow_type):
+        return SqlType.TIME
     if pyarrow.types.is_list(arrow_type) or pyarrow.types.is_large_list(arrow_type):
         return SqlType.ARRAY
     if pyarrow.types.is_struct(arrow_type):
@@ -80,9 +82,9 @@ def _arrow_type_to_dbapi_string(arrow_type: pyarrow.DataType) -> str:
     if pyarrow.types.is_map(arrow_type):
         return SqlType.MAP
     # Fallback for types the kernel hasn't been observed to emit yet
-    # (time32/time64, unsigned ints, dictionary, string_view,
-    # binary_view, fixed_size_*). ``str(arrow_type)`` produces shapes
-    # like ``"fixed_size_binary[16]"`` — distinguishable from the
+    # (unsigned ints, dictionary, string_view, binary_view,
+    # fixed_size_*). ``str(arrow_type)`` produces shapes like
+    # ``"fixed_size_binary[16]"`` — distinguishable from the
     # canonical slugs above, so callers can detect the unknown.
     return str(arrow_type)
 
@@ -103,11 +105,13 @@ def description_from_arrow_schema(schema: pyarrow.Schema) -> List[Tuple]:
     ``VARIANT`` → ``Utf8``). To recover the precise Databricks type
     name, we consult the field's metadata first — the kernel writes
     the server-reported type into ``databricks.type_name`` (see
-    ``databricks_sql_kernel::reader::metadata_keys``). Today only
-    ``VARIANT`` is special-cased here for parity with the Thrift
-    backend's behaviour; other precise types (``INTERVAL_*``,
-    ``GEOMETRY``, ``GEOGRAPHY``) collapse to their Arrow shape on
-    both backends and don't need a remap.
+    ``databricks_sql_kernel::reader::metadata_keys``). The names
+    honoured there are ``VARIANT``, ``ARRAY`` / ``MAP`` / ``STRUCT``,
+    ``GEOGRAPHY`` / ``GEOMETRY`` and ``TIME``; other precise types
+    (``INTERVAL_*``) collapse to their Arrow shape on both backends
+    and don't need a remap. ``TIME`` needs the metadata path in
+    particular for empty results, whose manifest physical schema is
+    ``Utf8`` and carries no TIME shape at all.
 
     ``precision`` / ``scale`` are extracted from ``Decimal128Type`` /
     ``Decimal256Type`` so DECIMAL columns expose the same
@@ -163,6 +167,9 @@ def _databricks_type_for_field(field: pyarrow.Field) -> str:
     - ``GEOGRAPHY`` / ``GEOMETRY`` (also ``Utf8`` on the wire — the
       server returns WKT/WKB text; only the manifest metadata marks
       them as geospatial).
+    - ``TIME`` (``time32`` / ``time64`` on the wire, or ``Utf8`` in
+      an empty-result manifest whose physical schema carries no TIME
+      shape — only the manifest metadata marks it as TIME).
     - The ``complex_types_as_json`` post-processor rewrites
       ``ARRAY`` / ``MAP`` / ``STRUCT`` columns to ``Utf8`` carrying
       compact JSON text. The Thrift backend reports the original
@@ -185,6 +192,11 @@ def _databricks_type_for_field(field: pyarrow.Field) -> str:
         # types (e.g. ``DECIMAL`` arrives as ``decimal`` on the
         # Arrow side, which matches Thrift).
         decoded = type_name.decode("ascii", errors="replace").lower()
+        # TIME may arrive with its declared precision (``"TIME(6)"``),
+        # like the Thrift backend's SqlName remap — strip a
+        # parenthesised suffix before the allow-list check so the
+        # logical type survives at every precision.
+        decoded = decoded.split("(", 1)[0]
         if decoded in {
             "variant",
             "array",
@@ -192,6 +204,7 @@ def _databricks_type_for_field(field: pyarrow.Field) -> str:
             "struct",
             "geography",
             "geometry",
+            "time",
         }:
             return decoded
     return _arrow_type_to_dbapi_string(field.type)
