@@ -46,7 +46,6 @@ from databricks.sql.backend.reyden_warehouse_cache import (
 from databricks.sql.backend.databricks_client import DatabricksClient
 from databricks.sql.utils import (
     ParamEscaper,
-    inject_parameters,
     transform_paramstyle,
     ColumnTable,
     ColumnQueue,
@@ -194,6 +193,17 @@ class Connection:
                 decision. This is an intentional divergence from the
                 Thrift/SEA paths, where an explicit ``True`` can still
                 be suppressed by the feature flag.
+
+                Kernel overrides: _port is passed to the kernel, which applies it to
+                the host. _connection_uri (https://host[:port]/path?query) sets host,
+                port, path and query, as on Thrift, and wins over _port.
+            :param enable_geospatial_support: `bool`, optional (default is False)
+                Kernel backend only. Controls the public representation of
+                ``GEOMETRY`` and ``GEOGRAPHY`` result values. ``True`` returns
+                ``{"srid": int, "wkb": bytes}``; ``False`` returns WKT / EWKT
+                strings (for example ``"SRID=4326;POINT(1 2)"``). The
+                conversion is local to the kernel/driver and this option is
+                never sent to the SQL Execution API.
             :param use_hybrid_disposition: `bool`, optional (default is False)
                 Use the hybrid disposition instead of the inline disposition.
             :param server_hostname: Databricks instance host name.
@@ -240,6 +250,16 @@ class Connection:
 
             user_agent_entry: `str`, optional
                 A custom tag to append to the User-Agent header. This is typically used by partners to identify their applications.. If not specified, it will use the default user agent PyDatabricksSqlConnector
+
+            max_download_threads: `int`, optional (default 16 with use_kernel=True, otherwise 10)
+                CloudFetch download window. With use_kernel=True, bounds downloading
+                and queued chunks ahead of consumption, excluding consumer buffers;
+                it is not a byte limit. Must be a positive integer on the kernel
+                backend and is fixed when connecting. On the kernel backend, values above
+                256 are clamped.
+                An explicit cloudfetch_max_chunks_in_memory in session_configuration
+                takes precedence, case-insensitively. Invalid raw overrides warn and
+                retain the kernel default of 16.
 
             experimental_oauth_persistence: configures preferred storage for persisting oauth tokens.
                 This has to be a class implementing `OAuthPersistence`.
@@ -315,6 +335,11 @@ class Connection:
                 This allows
                 1. cursor.tables() to return METRIC_VIEW table type
                 2. cursor.columns() to return "measure" column type
+            :param escape_catalog_name: `bool`, optional (default is False)
+                Escape unescaped underscores in catalog names for schemas(), tables(),
+                and columns() metadata requests. Existing escapes and % wildcards are
+                preserved. Kernel schemas() and columns() already use exact catalog
+                identifiers, so their catalog names are passed through unchanged.
             :param fetch_autocommit_from_server: `bool`, optional (default is False)
                 When True, the connection.autocommit property queries the server for current state
                 using SET AUTOCOMMIT instead of returning cached value.
@@ -353,7 +378,8 @@ class Connection:
         #  On Thrift, the timeout in seconds for socket send, recv and connect
         #  operations. On the kernel path, a positive value is the total HTTP
         #  request deadline. Kernel values of None or 0 select its 120-second
-        #  default; 0 is neither unlimited nor an immediate timeout.
+        #  default; 0 is neither unlimited nor an immediate timeout. For a
+        #  Volume file transfer the kernel uses it as an idle limit instead.
         # _disable_pandas
         #  In case the deserialisation through pandas causes any issues, it can be disabled with
         #  this flag.
@@ -402,7 +428,14 @@ class Connection:
         )
 
         client_context = build_client_context(server_hostname, __version__, **kwargs)
-        self.http_client = UnifiedHttpClient(client_context)
+        # The kernel owns its HTTP transport. A credentials_provider still needs
+        # the connector's client for its token-federation exchange, as on Thrift.
+        self.http_client: Optional[UnifiedHttpClient] = (
+            None
+            if kwargs.get("use_kernel", False)
+            and not kwargs.get("credentials_provider")
+            else UnifiedHttpClient(client_context)
+        )
 
         try:
             self.session = self._open_session_with_reyden_fallback(
@@ -472,10 +505,13 @@ class Connection:
         )
 
         # Determine proxy usage
-        use_proxy = self.http_client.using_proxy()
+        use_proxy = (
+            self.http_client.using_proxy() if self.http_client is not None else False
+        )
         proxy_host_info = None
         if (
-            use_proxy
+            self.http_client is not None
+            and use_proxy
             and self.http_client.proxy_uri
             and isinstance(self.http_client.proxy_uri, str)
         ):
@@ -1199,8 +1235,7 @@ class Cursor:
                 The list is always empty because native parameters are never used under the inline approach
         """
 
-        escaped_values = self.escaper.escape_args(params)
-        rendered_statement = inject_parameters(stmt, escaped_values)
+        rendered_statement = self.escaper.render_inline(stmt, params)
 
         return rendered_statement, NO_NATIVE_PARAMS
 
@@ -1376,6 +1411,8 @@ class Cursor:
                 session_id_hex=self.connection.get_session_id_hex(),
             )
 
+        # Only Thrift reaches these handlers; kernel backends transfer during execute.
+        assert self.connection.http_client is not None
         with open(local_file, "rb") as fh:
             r = self.connection.http_client.request(
                 HttpMethod.PUT, presigned_url, body=fh.read(), headers=headers
@@ -1434,6 +1471,7 @@ class Cursor:
                 session_id_hex=self.connection.get_session_id_hex(),
             )
 
+        assert self.connection.http_client is not None
         r = self.connection.http_client.request(
             HttpMethod.PUT, presigned_url, body=stream.read(), headers=headers
         )
@@ -1456,6 +1494,7 @@ class Cursor:
                 session_id_hex=self.connection.get_session_id_hex(),
             )
 
+        assert self.connection.http_client is not None
         r = self.connection.http_client.request(
             HttpMethod.GET, presigned_url, headers=headers
         )
@@ -1480,6 +1519,7 @@ class Cursor:
     ):
         """Make an HTTP DELETE request to the presigned_url"""
 
+        assert self.connection.http_client is not None
         r = self.connection.http_client.request(
             HttpMethod.DELETE, presigned_url, headers=headers
         )
@@ -1576,6 +1616,7 @@ class Cursor:
             enforce_embedded_schema_correctness=enforce_embedded_schema_correctness,
             row_limit=self.row_limit,
             query_tags=query_tags,
+            input_stream=input_stream,
         )
 
         # Surface the affected-row count for DML (INSERT/UPDATE/DELETE/MERGE) as
@@ -1690,6 +1731,13 @@ class Cursor:
             self.active_result_set = self.backend.get_execution_result(
                 self.active_command_id, self
             )
+
+            num_modified_rows = (
+                self.active_result_set.num_modified_rows
+                if self.active_result_set
+                else None
+            )
+            self.rowcount = num_modified_rows if num_modified_rows is not None else -1
 
             if self.active_result_set and self.active_result_set.is_staging_operation:
                 self._handle_staging_operation(
@@ -1934,19 +1982,19 @@ class Cursor:
         The command should be closed to free resources from the server.
         This method can be called from another thread.
         """
-        if self.active_command_id is not None:
-            self.backend.cancel_command(self.active_command_id)
-            return
-        # No command id yet. A backend whose synchronous ``execute()``
-        # blocks without first publishing a command id (the kernel
-        # backend) may still have a server statement in flight. Such a
-        # backend exposes ``cancel_running_cursor(cursor)`` -> bool to
-        # cancel it; it returns True if something was actually
-        # cancelled. Opt-in via getattr so the Thrift / SEA backends
-        # (which set ``active_command_id`` before blocking) are
+        # A backend whose synchronous ``execute()`` blocks without first
+        # publishing a command id (the kernel backend) exposes
+        # ``cancel_running_cursor(cursor)`` -> bool, True if it cancelled
+        # a statement in flight. Try it first: until that execute
+        # returns, ``active_command_id`` still names the cursor's
+        # previous statement. Opt-in via getattr so the Thrift / SEA
+        # backends (which set ``active_command_id`` before blocking) are
         # unaffected.
         cancel_running_cursor = getattr(self.backend, "cancel_running_cursor", None)
         if cancel_running_cursor is not None and cancel_running_cursor(self):
+            return
+        if self.active_command_id is not None:
+            self.backend.cancel_command(self.active_command_id)
             return
         logger.warning(
             "Attempting to cancel a command, but there is no "

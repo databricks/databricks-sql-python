@@ -16,17 +16,27 @@ Phase 1 gaps documented in the integration design:
 
 - ``query_tags`` on execute is not supported (kernel exposes
   ``statement_conf`` but PyO3 doesn't surface it).
-- Volume PUT/GET (staging operations): kernel has no Volume API
-  yet. Users on Thrift-only paths.
 """
 
 from __future__ import annotations
 
 import inspect
 import logging
+import os
 import threading
 import uuid
-from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING, Union
+from typing import (
+    Any,
+    BinaryIO,
+    Dict,
+    FrozenSet,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    TYPE_CHECKING,
+    Union,
+)
 
 from databricks.sql.backend.databricks_client import DatabricksClient
 from databricks.sql.backend.kernel._errors import (
@@ -49,6 +59,7 @@ from databricks.sql.exc import (
     ProgrammingError,
 )
 from databricks.sql.telemetry.telemetry_client import TelemetryHelper
+from databricks.sql.utils import escape_metadata_catalog_name
 
 if TYPE_CHECKING:
     from databricks.sql.client import Cursor
@@ -73,41 +84,6 @@ logger = logging.getLogger(__name__)
 # per-request skip-and-warn.
 _KERNEL_MANAGED_HEADERS = frozenset({"authorization", "x-databricks-org-id"})
 
-# Leading verbs of SQL volume/staging statements. Detected by the
-# leading token (case-insensitive) so the kernel backend can fail loud
-# on staging ops it can't service — see ``execute_command``.
-_STAGING_VERBS = ("PUT", "GET", "REMOVE")
-
-
-def _strip_leading_sql_comments(sql: str) -> str:
-    """Strip leading whitespace and SQL comments (``-- …`` line and
-    ``/* … */`` block, possibly several) from ``sql``, returning the
-    remainder.
-
-    Needed so staging detection sees the real leading verb: a
-    comment-prefixed staging op (``-- upload\\nPUT …`` or
-    ``/* c */ PUT …``, common in ETL scripts) must still be classified
-    as staging, or it would slip past the guard into the silent-no-op
-    bug. Block comments do not nest in Databricks SQL, so a simple
-    scan-to-``*/`` is correct.
-    """
-    i = 0
-    n = len(sql)
-    while i < n:
-        if sql[i].isspace():
-            i += 1
-        elif sql.startswith("--", i):
-            # Line comment: skip to end of line (or string).
-            nl = sql.find("\n", i)
-            i = n if nl == -1 else nl + 1
-        elif sql.startswith("/*", i):
-            # Block comment: skip to closing */ (or end if unterminated).
-            close = sql.find("*/", i + 2)
-            i = n if close == -1 else close + 2
-        else:
-            break
-    return sql[i:]
-
 
 def _is_not_found(exc: BaseException) -> bool:
     """True iff ``exc`` is a kernel ``NotFound`` error (HTTP 404 /
@@ -127,6 +103,16 @@ def _is_not_found(exc: BaseException) -> bool:
     )
 
 
+def _async_statement_reader(owner: Any) -> Any:
+    reader = getattr(owner, "reader", None)
+    if not callable(reader):
+        raise NotSupportedError(
+            "Independent async reads require a newer databricks-sql-kernel "
+            "wheel that exposes ExecutedAsyncStatement.reader()."
+        )
+    return reader()
+
+
 def _catalog_or_none(value: Optional[str]) -> Optional[str]:
     """Map supported all-catalog wildcards to the kernel's unset filter."""
     if value is None or value in ("%", "*"):
@@ -134,19 +120,22 @@ def _catalog_or_none(value: Optional[str]) -> Optional[str]:
     return value
 
 
-def _is_staging_statement(operation: str) -> bool:
-    """True iff ``operation`` is a volume/staging statement (PUT / GET /
-    REMOVE).
+def _allowed_paths(staging_allowed_local_path: object) -> List[Any]:
+    if isinstance(staging_allowed_local_path, (str, os.PathLike)):
+        return [staging_allowed_local_path]
+    if isinstance(staging_allowed_local_path, list):
+        return staging_allowed_local_path
+    return []
 
-    Strips leading whitespace + SQL comments first (so a comment-
-    prefixed staging op is still caught), then matches the leading token
-    only — so a normal query that merely *contains* the word (e.g.
-    ``SELECT 'GET' AS x``) isn't misflagged.
-    """
-    stripped = _strip_leading_sql_comments(operation)
-    # First whitespace-delimited token, uppercased.
-    verb = stripped.split(None, 1)[0].upper() if stripped.strip() else ""
-    return verb in _STAGING_VERBS
+
+class _KernelSessionParameterSupport(NamedTuple):
+    session_type: Any
+    parameters: FrozenSet[str]
+    accepts_kwargs: bool
+
+
+_KERNEL_SESSION_PARAMETER_SUPPORT: Optional[_KernelSessionParameterSupport] = None
+_KERNEL_SESSION_PARAMETER_SUPPORT_LOCK = threading.Lock()
 
 
 def _kernel_session_accepts_kwarg(name: str) -> bool:
@@ -160,13 +149,62 @@ def _kernel_session_accepts_kwarg(name: str) -> bool:
     can't be introspected because omitting an accepted optional kwarg is safer
     than forwarding an unsupported one.
     """
-    try:
-        params = inspect.signature(_kernel.Session).parameters
-    except (TypeError, ValueError):
-        return False
-    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return True
-    return name in params
+    global _KERNEL_SESSION_PARAMETER_SUPPORT
+    session_type = _kernel.Session
+    support = _KERNEL_SESSION_PARAMETER_SUPPORT
+    if support is None or support.session_type is not session_type:
+        with _KERNEL_SESSION_PARAMETER_SUPPORT_LOCK:
+            session_type = _kernel.Session
+            support = _KERNEL_SESSION_PARAMETER_SUPPORT
+            if support is None or support.session_type is not session_type:
+                try:
+                    params = inspect.signature(session_type).parameters
+                except (TypeError, ValueError):
+                    support = _KernelSessionParameterSupport(
+                        session_type, frozenset(), False
+                    )
+                else:
+                    support = _KernelSessionParameterSupport(
+                        session_type,
+                        frozenset(params),
+                        any(
+                            p.kind is inspect.Parameter.VAR_KEYWORD
+                            for p in params.values()
+                        ),
+                    )
+                _KERNEL_SESSION_PARAMETER_SUPPORT = support
+    return support.accepts_kwargs or name in support.parameters
+
+
+def _kernel_geospatial_kwargs(value: bool) -> Dict[str, bool]:
+    """Build the explicit native geospatial-support kwarg.
+
+    The value is always passed explicitly so the driver and kernel contracts
+    cannot drift. Older kernel wheels do not declare
+    ``enable_geospatial_support`` and must fail clearly rather than silently
+    return a different public value shape.
+    """
+    if not isinstance(value, bool):
+        raise ValueError(
+            "enable_geospatial_support must be a bool; " f"got {type(value).__name__}"
+        )
+    if not _kernel_session_accepts_kwarg("enable_geospatial_support"):
+        raise NotSupportedError(
+            "enable_geospatial_support requires a newer databricks-sql-kernel "
+            "wheel that exposes geospatial result representation support."
+        )
+    return {"enable_geospatial_support": value}
+
+
+def _validate_telemetry_flush_interval_ms(value: Any) -> None:
+    # PyO3 would accept True as 1ms and report other bad values without
+    # naming the option, so reject them before the kernel sees them.
+    if value is not None and (
+        isinstance(value, bool) or not isinstance(value, int) or value <= 0
+    ):
+        raise ValueError(
+            f"telemetry_flush_interval_ms must be a positive int; got {value!r}"
+        )
 
 
 def _kernel_telemetry_kwargs(options: Dict[str, Any]) -> Dict[str, Any]:
@@ -196,6 +234,10 @@ def _kernel_telemetry_kwargs(options: Dict[str, Any]) -> Dict[str, Any]:
         candidates["telemetry_enabled"] = bool(options["enable_telemetry"])
     if options.get("telemetry_batch_size") is not None:
         candidates["telemetry_batch_size"] = options["telemetry_batch_size"]
+    if options.get("telemetry_flush_interval_ms") is not None:
+        candidates["telemetry_flush_interval_ms"] = options[
+            "telemetry_flush_interval_ms"
+        ]
     if options.get("telemetry_circuit_breaker_enabled") is not None:
         candidates["telemetry_circuit_breaker_enabled"] = options[
             "telemetry_circuit_breaker_enabled"
@@ -237,10 +279,12 @@ class KernelDatabricksClient(DatabricksClient):
         # toggles, mTLS client cert/key). ``http_headers`` is forwarded
         # to the kernel as custom request headers (it carries the
         # connector's composed ``User-Agent`` + any caller headers + the
-        # SPOG ``x-databricks-org-id``). ``http_client`` / ``port`` are
-        # still accept-and-ignore — the kernel manages its own HTTP
-        # stack.
+        # SPOG ``x-databricks-org-id``). ``port`` (the resolved ``_port``,
+        # or ``None``) is forwarded as the kernel's ``port`` kwarg, which
+        # the kernel applies to ``server_hostname``. ``http_client`` is
+        # accept-and-ignore — the kernel manages its own HTTP stack.
         self._server_hostname = server_hostname
+        self._port: Any = kwargs.get("port")
         self._http_path = http_path
         self._auth_provider = auth_provider
         self._ssl_options = ssl_options
@@ -262,11 +306,30 @@ class KernelDatabricksClient(DatabricksClient):
         # The kernel binding owns type and range validation.
         self._request_timeout_secs = kwargs.get("request_timeout_secs")
         self._max_connections = kwargs.get("max_connections")
+        self._staging_allowed_local_path = kwargs.get("staging_allowed_local_path")
+        self._use_cloud_fetch = kwargs.get("use_cloud_fetch", True)
+        self._max_download_threads = kwargs.get("max_download_threads", 16)
+        if (
+            isinstance(self._max_download_threads, bool)
+            or not isinstance(self._max_download_threads, int)
+            or self._max_download_threads <= 0
+        ):
+            raise ValueError("max_download_threads must be a positive integer")
+        # Opt-in native GEOMETRY / GEOGRAPHY support. True requests
+        # the canonical Arrow struct and surfaces as ``{"srid": int, "wkb":
+        # bytes}`` through pyarrow; False requests WKT / EWKT strings. This is
+        # intentionally separate from ``session_configuration``: it is never
+        # forwarded to SEA.
+        self._enable_geospatial_support = kwargs.get("enable_geospatial_support", False)
         # Kernel telemetry phase 7 adds binding/runtime identity and
         # telemetry config kwargs directly to ``databricks_sql_kernel.Session``.
         self._telemetry_options = kwargs.get("telemetry_options") or {}
+        _validate_telemetry_flush_interval_ms(
+            self._telemetry_options.get("telemetry_flush_interval_ms")
+        )
         self._catalog = catalog
         self._schema = schema
+        self._escape_catalog_name = kwargs.get("escape_catalog_name", False)
         # ``_use_arrow_native_complex_types`` is the connector-side
         # toggle for whether complex columns (ARRAY / MAP / STRUCT)
         # are surfaced as native Arrow shapes or as compact JSON
@@ -308,13 +371,13 @@ class KernelDatabricksClient(DatabricksClient):
         # ``get_execution_result`` use this owning handle before result
         # streaming starts so kernel async statement telemetry is
         # finalized on the original ``ExecuteStatementAsync`` telemetry
-        # object, then fall back to attach-by-id for re-fetch /
-        # cross-process cases.
+        # object, then use derived readers for re-fetch and attach-by-id
+        # for cross-process cases.
         self._async_handles: Dict[str, Any] = {}
         self._async_result_stream_started: Set[str] = set()
         # Async ids whose owning-handle ``status()`` poll is currently in
         # flight. A second concurrent poll of the same id (before result
-        # streaming is claimed) is routed to the attach-by-id fallback so
+        # streaming is claimed) is routed to a reader derived from the owner so
         # it gets a fresh kernel handle instead of racing ``status()`` on
         # the shared owning handle. Guarded by ``_async_handles_lock``;
         # each entry is transient (added before the poll, discarded in a
@@ -352,12 +415,16 @@ class KernelDatabricksClient(DatabricksClient):
     ) -> SessionId:
         if self._kernel_session is not None:
             raise InterfaceError("KernelDatabricksClient already has an open session.")
-        # ``session_configuration`` flows through to the kernel's
-        # ``session_conf`` map verbatim; the SEA endpoint enforces
-        # its own allow-list and rejects unknown keys.
-        session_conf: Optional[Dict[str, str]] = None
-        if session_configuration:
-            session_conf = {k: str(v) for k, v in session_configuration.items()}
+        # The kernel consumes client settings locally before forwarding server parameters.
+        session_conf = {k: str(v) for k, v in (session_configuration or {}).items()}
+        if not any(
+            k.lower() == "cloudfetch_max_chunks_in_memory" for k in session_conf
+        ):
+            session_conf["cloudfetch_max_chunks_in_memory"] = str(
+                min(self._max_download_threads, 256)
+            )
+        if not self._use_cloud_fetch:
+            session_conf["cloudfetch_enabled"] = "false"
         # The kwarg builds run INSIDE the try so the ``finally`` scrub
         # below always fires — including when ``kernel_auth_kwargs``
         # itself raises mid-build (e.g. an OAuth token-exchange failure
@@ -372,6 +439,13 @@ class KernelDatabricksClient(DatabricksClient):
                 self._auth_provider,
                 self._auth_options,
             )
+            if "header_provider" in auth_kwargs and not (
+                _kernel_session_accepts_kwarg("header_provider")
+            ):
+                raise NotSupportedError(
+                    "credentials_provider requires a newer databricks-sql-kernel "
+                    "wheel that accepts a header provider."
+                )
             # Translate the connector's SSLOptions into the kernel's
             # ``tls_*`` Session kwargs. Empty when TLS is at defaults.
             tls_kwargs = _kernel_tls_kwargs(self._ssl_options)
@@ -379,9 +453,29 @@ class KernelDatabricksClient(DatabricksClient):
             # kernel's ``retry_*`` kwargs. Empty when at defaults.
             retry_kwargs = _kernel_retry_kwargs(self._retry_options)
             telemetry_kwargs = _kernel_telemetry_kwargs(self._telemetry_options)
+            geospatial_kwargs = _kernel_geospatial_kwargs(
+                self._enable_geospatial_support
+            )
+            # The kernel validates the port and applies it to the host; unset sends nothing.
+            port_kwargs: Dict[str, Any] = {}
+            if self._port is not None:
+                if not _kernel_session_accepts_kwarg("port"):
+                    raise NotSupportedError(
+                        "_port requires a newer databricks-sql-kernel wheel "
+                        "that accepts a connection port."
+                    )
+                port_kwargs["port"] = self._port
             max_connections_kwargs: Dict[str, Any] = {}
             if _kernel_session_accepts_kwarg("max_connections"):
                 max_connections_kwargs["max_connections"] = self._max_connections
+            # Volume transfers, including those of statements another connection
+            # submitted, use these directories; an empty list still runs a REMOVE
+            # and a PUT from input_stream.
+            volume_kwargs: Dict[str, Any] = {}
+            if _kernel_session_accepts_kwarg("volume_allowed_paths"):
+                volume_kwargs["volume_allowed_paths"] = _allowed_paths(
+                    self._staging_allowed_local_path
+                )
             # Forward caller / connector HTTP headers. The kernel applies
             # them on every request; a caller ``User-Agent`` is appended
             # to the kernel's base UA. Only pass the kwarg when there's
@@ -426,7 +520,10 @@ class KernelDatabricksClient(DatabricksClient):
                 **tls_kwargs,
                 **retry_kwargs,
                 **telemetry_kwargs,
+                **geospatial_kwargs,
+                **port_kwargs,
                 **max_connections_kwargs,
+                **volume_kwargs,
                 **http_headers_kwargs,
             )
         except Exception as exc:
@@ -521,10 +618,12 @@ class KernelDatabricksClient(DatabricksClient):
         enforce_embedded_schema_correctness: bool,
         row_limit: Optional[int] = None,
         query_tags: Optional[Dict[str, Optional[str]]] = None,
+        input_stream: Optional[BinaryIO] = None,
     ) -> Union["ResultSet", None]:
         if self._kernel_session is None:
             raise InterfaceError("Cannot execute_command without an open session.")
 
+        input_position = None
         try:
             stmt = self._kernel_session.statement()
         except Exception as exc:
@@ -533,29 +632,12 @@ class KernelDatabricksClient(DatabricksClient):
         # ``_async_statements`` and closed by ``close_command``); the sync
         # path drops it in finally. ``close_stmt`` is the post-success
         # decision flag — it stays True on sync, flips to False on async.
-        # Volume/staging (PUT/GET/REMOVE) is not supported on the kernel
-        # path: the kernel returns the staging control row as a normal
-        # result set (``KernelResultSet.is_staging_operation`` is always
-        # False), so the connector's ``_handle_staging_operation`` never
-        # fires and NO file is transferred. Rather than silently no-op
-        # (the Thrift path performs the presigned-URL upload/download),
-        # fail loud at the call site so ETL scripts don't ingest
-        # stale/missing data. Detected by the leading SQL verb — the
-        # only signal available pre-execute, since the kernel exposes no
-        # staging marker today.
-        if _is_staging_statement(operation):
-            raise NotSupportedError(
-                "Volume / staging operations (PUT / GET / REMOVE) are not "
-                "supported on the kernel backend (use_kernel=True); the file "
-                "transfer would silently not happen. Use the Thrift backend "
-                "for staging operations."
-            )
-
         close_stmt = True
         try:
             try:
                 stmt.set_sql(operation)
                 stmt.set_row_limit(row_limit)
+                stmt.set_lz4_compression(bool(lz4_compression))
                 if query_tags:
                     # Per-statement query tags. The kernel serialises the
                     # dict (None value -> bare key) into the SEA
@@ -565,6 +647,17 @@ class KernelDatabricksClient(DatabricksClient):
                     stmt.set_query_tags(query_tags)
                 if parameters:
                     bind_tspark_params(stmt, parameters)
+                # As on Thrift, only a stream PUT reads input_stream. The
+                # kernel needs the bytes before the statement runs, so a
+                # failure seeks the stream back for a retry.
+                if input_stream is not None and "__input_stream__" in operation:
+                    seekable = getattr(input_stream, "seekable", None)
+                    if seekable is not None and seekable():
+                        input_position = input_stream.tell()
+                    input_bytes = input_stream.read()
+                    if isinstance(input_bytes, str):
+                        input_bytes = input_bytes.encode("utf-8")
+                    stmt.set_volume_input(input_bytes)
                 if async_op:
                     async_exec = stmt.submit()
                     command_id = CommandId.from_sea_statement_id(
@@ -606,6 +699,11 @@ class KernelDatabricksClient(DatabricksClient):
                 # produced to reap it.
                 close_stmt = False
             except Exception as exc:
+                if input_stream is not None and input_position is not None:
+                    try:
+                        input_stream.seek(input_position)
+                    except Exception:
+                        pass
                 # Failed sync execute: publish the server-issued
                 # statement id (observed mid-execute via the canceller's
                 # inflight slot, still registered here — the finally pops
@@ -764,12 +862,10 @@ class KernelDatabricksClient(DatabricksClient):
         # connection (including a fresh cursor resuming the id) resolves
         # the same owning handle until result streaming is claimed — see
         # the concurrency note below for the limits that places on
-        # concurrent polling. Once result streaming has been claimed, or
-        # when this connector genuinely never held the handle (a
-        # cross-process / restarted-process resume), re-attach to the
-        # statement by id. SEA keys GetStatementStatus purely on the id,
-        # so a statement the connector no longer holds a handle for is
-        # still queryable. CLOSED comes straight from the server: after a
+        # concurrent polling. Once result streaming has been claimed,
+        # derive a reader from the retained owner. If this connector never
+        # held the owner (a cross-process / restarted-process resume),
+        # attach by statement id. CLOSED comes straight from the server: after a
         # statement is closed (DELETE) the server still returns 200
         # state=CLOSED until the result TTL elapses.
         if self._kernel_session is None:
@@ -783,26 +879,29 @@ class KernelDatabricksClient(DatabricksClient):
         # undefined, we reserve the owning handle for the first poller via
         # _async_status_in_flight: a second concurrent poll of the same id (before
         # result streaming is claimed) sees the id already in flight and falls
-        # through to the attach-by-id path, getting its own fresh kernel handle —
-        # preserving the pre-change behaviour where every caller re-attached by id
-        # and status() ran on distinct objects. The reservation is transient
+        # through to a reader derived from the owner. The reservation is transient
         # (discarded in the finally below), so serial polls still take the
         # telemetry-preserving owning-handle path.
         with self._async_handles_lock:
+            owner = self._async_handles.get(command_id.guid)
             handle = (
                 None
                 if (
                     command_id.guid in self._async_result_stream_started
                     or command_id.guid in self._async_status_in_flight
                 )
-                else self._async_handles.get(command_id.guid)
+                else owner
             )
             reserved_owning_handle = handle is not None
             if reserved_owning_handle:
                 self._async_status_in_flight.add(command_id.guid)
         try:
             if handle is None:
-                handle = self._kernel_session.attach_async_statement(command_id.guid)
+                handle = (
+                    _async_statement_reader(owner)
+                    if owner is not None
+                    else self._kernel_session.attach_async_statement(command_id.guid)
+                )
             state, failure = handle.status()
         except Exception as exc:
             if _is_not_found(exc):
@@ -829,7 +928,7 @@ class KernelDatabricksClient(DatabricksClient):
         finally:
             # Release the owning-handle reservation once this poll's
             # status() has completed (or raised). Only the reserver clears
-            # it, so a concurrent poll that fell through to attach-by-id
+            # it, so a concurrent poll that used a derived reader
             # never touches another poller's reservation.
             if reserved_owning_handle:
                 with self._async_handles_lock:
@@ -862,7 +961,7 @@ class KernelDatabricksClient(DatabricksClient):
         # handles intentionally use no-op telemetry, so always
         # re-attaching loses the SEA async statement row when the result
         # is drained. After the owning result stream has been started,
-        # attach by id for re-fetch. This preserves the Thrift-parity
+        # derive a reader for re-fetch. This preserves the Thrift-parity
         # behavior where results remain re-callable until explicit close.
         #
         # Concurrency: the owning handle is shared, and ``await_result()``
@@ -870,35 +969,39 @@ class KernelDatabricksClient(DatabricksClient):
         # handle a concurrent ``get_query_state`` poll is already using
         # for ``status()``. Mirror that method's guard here — if a status
         # poll has the owning handle reserved (guid in
-        # ``_async_status_in_flight``), fall through to attach-by-id and
-        # get a fresh kernel handle, exactly as an in-flight peer poll
+        # ``_async_status_in_flight``), derive an independent reader,
+        # exactly as an in-flight peer poll
         # does. In the normal serial flow (poll to terminal, then fetch)
         # the reservation is already discarded, so the fetch still takes
         # the telemetry-preserving owning-handle path.
         #
-        # If this process does not hold the owning handle (fresh cursor,
-        # restarted process, already re-fetched, or a concurrent poll
-        # holds it), ``attach_async_statement`` issues a
+        # If this connection does not hold the owning handle,
+        # ``attach_async_statement`` issues a
         # GetStatementStatus to seed the handle; a 404 (unknown / aged-out
         # id) surfaces as a NotFound KernelError mapped to
         # ``ProgrammingError`` below via ``_wrap_kernel_exception``.
         if self._kernel_session is None:
             raise InterfaceError("get_execution_result requires an open session.")
         with self._async_handles_lock:
+            owner = self._async_handles.get(command_id.guid)
             handle = (
                 None
                 if (
                     command_id.guid in self._async_result_stream_started
                     or command_id.guid in self._async_status_in_flight
                 )
-                else self._async_handles.get(command_id.guid)
+                else owner
             )
             uses_owning_handle = handle is not None
             if uses_owning_handle:
                 self._async_result_stream_started.add(command_id.guid)
         try:
             if handle is None:
-                handle = self._kernel_session.attach_async_statement(command_id.guid)
+                handle = (
+                    _async_statement_reader(owner)
+                    if owner is not None
+                    else self._kernel_session.attach_async_statement(command_id.guid)
+                )
             stream = handle.await_result()
         except Exception as exc:
             if uses_owning_handle:
@@ -914,12 +1017,14 @@ class KernelDatabricksClient(DatabricksClient):
         # owning handle's result stream has been started (and may be
         # partially consumed); re-awaiting that same handle on a retry is
         # not safe. Leaving the marker set routes any retry through the
-        # attach-by-id fallback, which re-materialises a fresh stream.
+        # reader fallback, which re-materialises a fresh stream.
         # The trade-off is that such a retry loses the async-statement
         # telemetry — an accepted, narrow gap limited to the case where
         # result-set construction fails after a successful await.
         try:
-            return self._make_result_set(stream, cursor, command_id)
+            result_set = self._make_result_set(stream, cursor, command_id)
+            result_set.num_modified_rows = handle.num_modified_rows
+            return result_set
         except Exception as exc:
             raise _wrap_kernel_exception("get_execution_result", exc) from exc
 
@@ -1013,13 +1118,13 @@ class KernelDatabricksClient(DatabricksClient):
         if self._kernel_session is None:
             raise InterfaceError("get_tables requires an open session.")
         try:
-            # ``table_types`` is filtered kernel-side (the kernel applies
-            # it to the reshaped result, case-insensitively as of the
-            # batch-3 kernel change), so we forward it and let the kernel
-            # do the work — no connector-side drain + refilter. Passing it
-            # through preserves streaming for large schemas.
+            # The kernel filters ``table_types`` with case-sensitive
+            # matching for Thrift parity. Forward the values unchanged
+            # to preserve those semantics and streaming for large schemas.
             stream = self._kernel_session.metadata().list_tables(
-                catalog=_catalog_or_none(catalog_name),
+                catalog=escape_metadata_catalog_name(
+                    _catalog_or_none(catalog_name), self._escape_catalog_name
+                ),
                 schema_pattern=schema_name,
                 table_pattern=table_name,
                 table_types=table_types if table_types else None,
@@ -1062,11 +1167,7 @@ class KernelDatabricksClient(DatabricksClient):
 
     @property
     def max_download_threads(self) -> int:
-        # CloudFetch parallelism lives kernel-side. This property is
-        # consulted by Thrift code paths that don't run for
-        # use_kernel=True; return a non-zero default so anything that
-        # peeks at it does not divide by zero.
-        return 10
+        return self._max_download_threads
 
 
 _STATE_TO_COMMAND_STATE: Dict[str, CommandState] = {

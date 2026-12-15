@@ -1,5 +1,7 @@
 import logging
 import re
+from functools import cached_property
+from urllib.parse import urlsplit
 from typing import Dict, Tuple, List, Optional, Any, Type, TYPE_CHECKING
 
 from databricks.sql.types import SSLOptions
@@ -13,6 +15,10 @@ from databricks.sql.backend.databricks_client import DatabricksClient
 from databricks.sql.backend.types import SessionId, BackendType
 from databricks.sql.common.unified_http_client import UnifiedHttpClient
 from databricks.sql.common.agent import detect as detect_agent
+from databricks.sql.common.feature_flag import (
+    FeatureFlagsContext,
+    FeatureFlagsContextFactory,
+)
 from databricks.sql.telemetry.telemetry_client import TelemetryClientFactory
 
 if TYPE_CHECKING:
@@ -42,12 +48,37 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def _kernel_endpoint(
+    server_hostname: str, http_path: str, kwargs: dict
+) -> Tuple[str, str, Any]:
+    """Resolve the kernel ``(host, http_path, port)``. ``_connection_uri`` gives the host
+    (with any port in it) and the path, and wins over ``_port``. Otherwise the arguments
+    pass through as is; the kernel validates the port and applies it to the host.
+    """
+    uri = kwargs.get("_connection_uri")
+    if not uri:
+        port = kwargs.get("_port")
+        # A digit string (e.g. from an env var or DSN) becomes the int it names, as Thrift
+        # accepts it. This is type coercion only; any other value reaches the kernel as is.
+        if isinstance(port, str) and port.strip().isascii() and port.strip().isdigit():
+            port = int(port)
+        return server_hostname, http_path, port
+    parts = urlsplit(uri)
+    # Credentials in the URI would reach the transport, so they are refused here.
+    if parts.scheme not in ("http", "https") or not parts.netloc or "@" in parts.netloc:
+        raise ValueError(
+            "Invalid _connection_uri: expected http(s)://host[:port]/path with no credentials"
+        )
+    path = parts.path + (f"?{parts.query}" if parts.query else "")
+    return f"{parts.scheme}://{parts.netloc}", path, None
+
+
 class Session:
     def __init__(
         self,
         server_hostname: str,
         http_path: str,
-        http_client: UnifiedHttpClient,
+        http_client: Optional[UnifiedHttpClient],
         http_headers: Optional[List[Tuple[str, str]]] = None,
         session_configuration: Optional[Dict[str, Any]] = None,
         catalog: Optional[str] = None,
@@ -134,7 +165,16 @@ class Session:
         # provider when an ``access_token`` is present, and ``None``
         # otherwise (OAuth M2M/U2M resolve purely from the raw kwargs
         # the bridge reads). The Thrift / SEA backends are unchanged.
-        if kwargs.get("use_kernel", False):
+        #
+        # A custom ``credentials_provider`` is the exception: it runs no
+        # OAuth flow, so the kernel gets the same provider chain Thrift
+        # builds (federation wrapper included) and calls it per request.
+        self.use_kernel = kwargs.get("use_kernel", False)
+        if self.use_kernel and kwargs.get("credentials_provider"):
+            self.auth_provider = get_python_sql_connector_auth_provider(
+                server_hostname, http_client=self.http_client, **kwargs
+            )
+        elif self.use_kernel:
             access_token = kwargs.get("access_token")
             self.auth_provider = (
                 AccessTokenAuthProvider(access_token) if access_token else None
@@ -155,6 +195,19 @@ class Session:
 
         self.protocol_version = None
 
+    @cached_property
+    def feature_flags(self) -> Optional[FeatureFlagsContext]:
+        """Attach this session's transport to the shared cache only when needed."""
+        if self.use_kernel:
+            return None
+        return FeatureFlagsContextFactory.get_instance(
+            self.host,
+            self.http_client,
+            self.auth_provider,
+            self.useragent_header,
+            self.get_spog_headers(),
+        )
+
     def _create_backend(
         self,
         server_hostname: str,
@@ -166,7 +219,6 @@ class Session:
     ) -> DatabricksClient:
         """Create and return the appropriate backend client."""
         self.use_sea = kwargs.get("use_sea", False)
-        self.use_kernel = kwargs.get("use_kernel", False)
 
         if self.use_kernel and self.use_sea:
             raise ValueError(
@@ -281,6 +333,11 @@ class Session:
                 "telemetry_batch_size": kwargs.get(
                     "telemetry_batch_size", TelemetryClientFactory.DEFAULT_BATCH_SIZE
                 ),
+                # Kernel-only: Thrift's exporter flushes on a fixed interval.
+                # When unset the kernel keeps its own default.
+                "telemetry_flush_interval_ms": kwargs.get(
+                    "telemetry_flush_interval_ms"
+                ),
                 # Preserve the caller's explicit circuit-breaker choice. When
                 # unset, leave it as None so the kernel owns the decision --
                 # mirroring the enable_telemetry handling above rather than
@@ -300,9 +357,23 @@ class Session:
                     "_telemetry_circuit_breaker_enabled"
                 ),
             }
+            kernel_host, kernel_http_path, kernel_port = _kernel_endpoint(
+                server_hostname, http_path, kwargs
+            )
+            if kernel_http_path != http_path:
+                # A _connection_uri can point at another workspace: re-derive the
+                # SPOG org-id header from the resolved path (a caller header still wins).
+                base_headers = [
+                    h for h in all_headers if h not in self._spog_headers.items()
+                ]
+                self._spog_headers = self._extract_spog_headers(
+                    kernel_http_path, base_headers
+                )
+                all_headers = base_headers + list(self._spog_headers.items())
             return KernelDatabricksClient(
-                server_hostname=server_hostname,
-                http_path=http_path,
+                server_hostname=kernel_host,
+                http_path=kernel_http_path,
+                port=kernel_port,
                 http_headers=all_headers,
                 auth_provider=auth_provider,
                 ssl_options=self.ssl_options,
@@ -314,7 +385,14 @@ class Session:
                 retry_options=kernel_retry_options,
                 request_timeout_secs=kwargs.get("_socket_timeout"),
                 max_connections=kwargs.get("_pool_maxsize") or None,
+                use_cloud_fetch=kwargs.get("use_cloud_fetch", True),
+                max_download_threads=kwargs.get("max_download_threads", 16),
+                enable_geospatial_support=kwargs.get(
+                    "enable_geospatial_support", False
+                ),
                 telemetry_options=kernel_telemetry_options,
+                escape_catalog_name=kwargs.get("escape_catalog_name", False),
+                staging_allowed_local_path=kwargs.get("staging_allowed_local_path"),
             )
 
         # These reference the lazily-resolved module attributes defined via

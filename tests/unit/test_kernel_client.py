@@ -13,10 +13,14 @@ client touches (``Session``, ``KernelError``, ``Statement``,
 
 from __future__ import annotations
 
+import errno
+import io
 import sys
+import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
-from unittest.mock import MagicMock
+from unittest.mock import call, MagicMock
 
 import pytest
 
@@ -95,6 +99,12 @@ from databricks.sql.exc import (
     ProgrammingError,
     ServerOperationError,
 )
+
+
+@pytest.fixture(autouse=True)
+def reset_kernel_session_parameter_support(monkeypatch):
+    monkeypatch.setattr(kernel_client, "_KERNEL_SESSION_PARAMETER_SUPPORT", None)
+
 
 # ---------------------------------------------------------------------------
 # Error mapping
@@ -177,6 +187,26 @@ def test_reraise_forwards_extended_status_attributes():
     assert out.diagnostic_info == "org.apache.spark...stack"
     assert out.display_message == "user-facing msg"
     assert out.error_details_json == '{"k":1}'
+
+
+def test_local_file_error_becomes_os_error():
+    err = _FakeKernelError(code="NotFound", message="No such file or directory")
+    err.local_os_error = errno.ENOENT
+    err.local_path = "/data/missing.csv"
+    out = kernel_client._reraise_kernel_error(err)
+    assert isinstance(out, FileNotFoundError)
+    assert out.errno == errno.ENOENT
+    assert out.filename == "/data/missing.csv"
+
+
+def test_volume_storage_http_error_is_operational_error():
+    err = _FakeKernelError(
+        code="NotFound", message="Volume storage request failed: HTTP 404"
+    )
+    err.error_code = "VOLUME_STORAGE_HTTP_ERROR"
+    out = kernel_client._reraise_kernel_error(err)
+    assert isinstance(out, OperationalError)
+    assert "HTTP 404" in str(out)
 
 
 def test_server_operation_error_populates_context_like_thrift():
@@ -344,6 +374,61 @@ def test_open_session_passes_complex_types_as_json_to_kernel(
     assert captured.get("complex_types_as_json") is expected_flag
 
 
+@pytest.mark.parametrize(
+    "kwargs, configuration, expected",
+    [
+        ({}, {"TIMEZONE": "UTC"}, {"TIMEZONE": "UTC"}),
+        (
+            {"use_cloud_fetch": True},
+            {"can_cloud_download": "false"},
+            {"can_cloud_download": "false"},
+        ),
+        ({"use_cloud_fetch": False}, None, {"cloudfetch_enabled": "false"}),
+        (
+            {"use_cloud_fetch": False},
+            {"TIMEZONE": "UTC"},
+            {"TIMEZONE": "UTC", "cloudfetch_enabled": "false"},
+        ),
+        (
+            {"use_cloud_fetch": False},
+            {"can_cloud_download": "true"},
+            {"can_cloud_download": "true", "cloudfetch_enabled": "false"},
+        ),
+        (
+            {"use_cloud_fetch": False},
+            {"CLOUDFETCH_ENABLED": "true", "cloudfetch_enabled": "true"},
+            {"CLOUDFETCH_ENABLED": "true", "cloudfetch_enabled": "false"},
+        ),
+    ],
+)
+def test_open_session_honors_cloudfetch_option(
+    monkeypatch, kwargs, configuration, expected
+):
+    captured = {}
+
+    def fake_session(**options):
+        captured.update(options)
+        session = MagicMock()
+        session.session_id = "sess-id"
+        return session
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    client = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        **kwargs,
+    )
+    original = dict(configuration) if configuration is not None else None
+    client.open_session(configuration, catalog=None, schema=None)
+    assert captured["session_conf"] == {
+        "cloudfetch_max_chunks_in_memory": "16",
+        **expected,
+    }
+    assert configuration == original
+
+
 @pytest.mark.parametrize("timeout", [None, 0, 12.5])
 def test_open_session_passes_request_timeout_to_kernel(monkeypatch, timeout):
     captured = {}
@@ -392,6 +477,222 @@ def test_open_session_passes_max_connections_to_kernel(monkeypatch, max_connecti
     assert captured["max_connections"] == max_connections
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_open_session_passes_geospatial_representation_to_kernel(monkeypatch, enabled):
+    captured = {}
+
+    def fake_session(*, enable_geospatial_support=True, **kw):
+        captured["enable_geospatial_support"] = enable_geospatial_support
+        sess = MagicMock()
+        sess.session_id = "sess-id"
+        return sess
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        enable_geospatial_support=enabled,
+    )
+
+    c.open_session(session_configuration=None, catalog=None, schema=None)
+
+    assert captured["enable_geospatial_support"] is enabled
+
+
+def test_open_session_disables_native_geospatial_support_by_default(monkeypatch):
+    captured = {}
+
+    def fake_session(**kw):
+        captured.update(kw)
+        sess = MagicMock()
+        sess.session_id = "sess-id"
+        return sess
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+    )
+
+    c.open_session(session_configuration=None, catalog=None, schema=None)
+
+    assert captured["enable_geospatial_support"] is False
+
+
+def test_open_session_rejects_explicit_geospatial_option_with_old_kernel(
+    monkeypatch,
+):
+    def fake_session_without_geospatial(
+        host,
+        http_path,
+        *,
+        catalog=None,
+        schema=None,
+        session_conf=None,
+        complex_types_as_json=False,
+        intervals_as_string=False,
+        request_timeout_secs=None,
+        auth_type=None,
+        access_token=None,
+    ):
+        sess = MagicMock()
+        sess.session_id = "sess-id"
+        return sess
+
+    monkeypatch.setattr(
+        kernel_client._kernel, "Session", fake_session_without_geospatial
+    )
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        enable_geospatial_support=False,
+    )
+
+    with pytest.raises(NotSupportedError, match="newer databricks-sql-kernel"):
+        c.open_session(session_configuration=None, catalog=None, schema=None)
+
+
+def test_geospatial_option_rejects_non_bool():
+    with pytest.raises(ValueError, match="must be a bool"):
+        kernel_client._kernel_geospatial_kwargs("false")
+
+
+@pytest.mark.parametrize("port", [8443, 443, 0])
+def test_open_session_passes_port_to_kernel_as_port_kwarg(monkeypatch, port):
+    """A set ``_port`` reaches the binding as ``port=`` as is. The host is passed
+    unchanged: the kernel validates the port and applies it, not the driver."""
+    captured = {}
+
+    def fake_session(**kw):
+        captured.update(kw)
+        return MagicMock(session_id="sess-id")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        port=port,
+    )
+    c.open_session(session_configuration=None, catalog=None, schema=None)
+
+    assert captured["host"] == "example.cloud.databricks.com"
+    assert captured["port"] == port
+
+
+def test_open_session_sends_no_port_kwarg_without_a_port(monkeypatch):
+    """An unset ``_port`` sends no ``port`` kwarg, so the default path is unchanged."""
+    captured = {}
+
+    def fake_session(**kw):
+        captured.update(kw)
+        return MagicMock(session_id="sess-id")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+    )
+    c.open_session(session_configuration=None, catalog=None, schema=None)
+
+    assert "port" not in captured
+    assert captured["host"] == "example.cloud.databricks.com"
+
+
+def test_open_session_port_on_a_kernel_without_port_raises_not_supported(
+    monkeypatch,
+):
+    def fake_session_without_port(host, http_path, *, enable_geospatial_support=False):
+        raise AssertionError("must not construct a session")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session_without_port)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        port=8443,
+    )
+
+    with pytest.raises(NotSupportedError, match="newer databricks-sql-kernel"):
+        c.open_session(session_configuration=None, catalog=None, schema=None)
+
+
+class _CountingProvider(AccessTokenAuthProvider):
+    def __init__(self):
+        super().__init__("unused")
+        self.calls = 0
+
+    def add_headers(self, request_headers):
+        self.calls += 1
+        request_headers["Authorization"] = f"Bearer prov#{self.calls}"
+
+
+def _provider_client(provider):
+    return kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=provider,
+        ssl_options=None,
+        auth_options={"credentials_provider": object(), "access_token": "pat#1"},
+    )
+
+
+def test_open_session_passes_credentials_provider_as_header_provider(monkeypatch):
+    """The kernel gets the connector's provider as a callable, not a token snapshot."""
+    captured = {}
+
+    def fake_session(**kw):
+        captured.update(kw)
+        return MagicMock(session_id="sess-id")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    provider = _CountingProvider()
+    _provider_client(provider).open_session(
+        session_configuration=None, catalog=None, schema=None
+    )
+
+    assert captured["auth_type"] == "external"
+    assert "access_token" not in captured
+    assert provider.calls == 0
+    assert captured["header_provider"]() == {"Authorization": "Bearer prov#1"}
+    assert captured["header_provider"]() == {"Authorization": "Bearer prov#2"}
+
+
+def test_open_session_credentials_provider_on_an_old_kernel_raises_not_supported(
+    monkeypatch,
+):
+    def fake_session_without_header_provider(
+        host,
+        http_path,
+        *,
+        auth_type=None,
+        access_token=None,
+        enable_geospatial_support=False,
+    ):
+        raise AssertionError("must not construct a session")
+
+    monkeypatch.setattr(
+        kernel_client._kernel, "Session", fake_session_without_header_provider
+    )
+    with pytest.raises(
+        NotSupportedError,
+        match="credentials_provider requires a newer databricks-sql-kernel",
+    ):
+        _provider_client(_CountingProvider()).open_session(
+            session_configuration=None, catalog=None, schema=None
+        )
+
+
 def test_open_session_passes_phase_7_telemetry_kwargs_to_kernel(monkeypatch):
     """Kernel telemetry phase 7 added binding/runtime identity and
     telemetry config kwargs to ``databricks_sql_kernel.Session``."""
@@ -430,6 +731,7 @@ def test_open_session_passes_phase_7_telemetry_kwargs_to_kernel(monkeypatch):
         telemetry_options={
             "enable_telemetry": True,
             "telemetry_batch_size": 17,
+            "telemetry_flush_interval_ms": 300_000,
             "telemetry_circuit_breaker_enabled": False,
         },
     )
@@ -449,7 +751,28 @@ def test_open_session_passes_phase_7_telemetry_kwargs_to_kernel(monkeypatch):
     assert captured["process_name"] is None
     assert captured["telemetry_enabled"] is True
     assert captured["telemetry_batch_size"] == 17
+    assert captured["telemetry_flush_interval_ms"] == 300_000
     assert captured["telemetry_circuit_breaker_enabled"] is False
+
+
+@pytest.mark.parametrize("value", [0, -1, "300000", 1.5, True])
+def test_invalid_telemetry_flush_interval_is_rejected(value):
+    with pytest.raises(ValueError, match="telemetry_flush_interval_ms"):
+        kernel_client.KernelDatabricksClient(
+            server_hostname="example.cloud.databricks.com",
+            http_path="/sql/1.0/warehouses/abc",
+            auth_provider=AccessTokenAuthProvider("dapi-test"),
+            ssl_options=None,
+            telemetry_options={"telemetry_flush_interval_ms": value},
+        )
+
+
+def test_unset_telemetry_flush_interval_is_not_forwarded(monkeypatch):
+    monkeypatch.setattr(kernel_client, "_kernel_session_accepts_kwarg", lambda _: True)
+    kwargs = kernel_client._kernel_telemetry_kwargs(
+        {"enable_telemetry": True, "telemetry_flush_interval_ms": None}
+    )
+    assert "telemetry_flush_interval_ms" not in kwargs
 
 
 def test_open_session_omits_optional_kwargs_kernel_does_not_accept(monkeypatch):
@@ -490,6 +813,7 @@ def test_open_session_omits_optional_kwargs_kernel_does_not_accept(monkeypatch):
         catalog=None,
         schema=None,
         session_conf=None,
+        enable_geospatial_support=True,
         complex_types_as_json=False,
         intervals_as_string=False,
         request_timeout_secs=None,
@@ -523,7 +847,11 @@ def test_open_session_omits_optional_kwargs_kernel_does_not_accept(monkeypatch):
     # The kwargs the client builds must be filtered to what fake_session
     # accepts, so open_session succeeds instead of raising TypeError.
     kwargs = kernel_client._kernel_telemetry_kwargs(
-        {"enable_telemetry": True, "telemetry_batch_size": 17}
+        {
+            "enable_telemetry": True,
+            "telemetry_batch_size": 17,
+            "telemetry_flush_interval_ms": 300_000,
+        }
     )
     assert kwargs == {}, f"expected no unsupported phase-7 kwargs, got {kwargs}"
 
@@ -541,7 +869,120 @@ def test_open_session_omits_optional_kwargs_kernel_does_not_accept(monkeypatch):
     assert captured["host"] == "example.cloud.databricks.com"
 
 
-def test_kernel_session_accepts_kwarg_falls_closed_when_not_introspectable(monkeypatch):
+def test_kernel_session_signature_is_reused(monkeypatch):
+    class Session:
+        def __init__(self, *, driver_name=None, max_connections=None):
+            pass
+
+    signature = MagicMock(wraps=kernel_client.inspect.signature)
+    monkeypatch.setattr(kernel_client._kernel, "Session", Session)
+    monkeypatch.setattr(kernel_client.inspect, "signature", signature)
+
+    assert kernel_client._kernel_session_accepts_kwarg("driver_name") is True
+    assert kernel_client._kernel_session_accepts_kwarg("max_connections") is True
+    assert kernel_client._kernel_session_accepts_kwarg("unsupported") is False
+    signature.assert_called_once_with(Session)
+
+
+@pytest.mark.parametrize("signature_error", [None, TypeError, ValueError])
+def test_kernel_session_signature_is_shared_across_threads(
+    monkeypatch, signature_error
+):
+    class Session:
+        def __init__(self, *, driver_name=None):
+            pass
+
+    inspect_signature = kernel_client.inspect.signature
+    lock = threading.Lock()
+    lock_attempted = threading.Event()
+    signature_started = threading.Event()
+    release_signature = threading.Event()
+
+    class NotifyingLock:
+        def __enter__(self):
+            lock_attempted.set()
+            return lock.__enter__()
+
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+
+    def inspect_session(session_type):
+        signature_started.set()
+        assert release_signature.wait(timeout=10)
+        if signature_error is not None:
+            raise signature_error("no signature found for builtin type")
+        return inspect_signature(session_type)
+
+    signature = MagicMock(side_effect=inspect_session)
+    monkeypatch.setattr(kernel_client._kernel, "Session", Session)
+    monkeypatch.setattr(kernel_client.inspect, "signature", signature)
+    monkeypatch.setattr(
+        kernel_client, "_KERNEL_SESSION_PARAMETER_SUPPORT_LOCK", NotifyingLock()
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(
+            kernel_client._kernel_session_accepts_kwarg, "driver_name"
+        )
+        try:
+            assert signature_started.wait(timeout=10)
+            lock_attempted.clear()
+            second = executor.submit(
+                kernel_client._kernel_session_accepts_kwarg, "unsupported"
+            )
+            assert lock_attempted.wait(timeout=10)
+        finally:
+            release_signature.set()
+        assert first.result(timeout=10) is (signature_error is None)
+        assert second.result(timeout=10) is False
+
+    signature.assert_called_once_with(Session)
+
+
+@pytest.mark.parametrize("signature_error", [None, TypeError, ValueError])
+def test_kernel_session_signature_refreshes_when_class_changes(
+    monkeypatch, signature_error
+):
+    class OriginalSession:
+        def __init__(self, *, driver_name=None, **kwargs):
+            pass
+
+    class ReplacementSession:
+        def __init__(self, *, max_connections=None):
+            pass
+
+    inspect_signature = kernel_client.inspect.signature
+
+    def inspect_session(session_type):
+        if session_type is OriginalSession and signature_error is not None:
+            raise signature_error("no signature found for builtin type")
+        return inspect_signature(session_type)
+
+    signature = MagicMock(side_effect=inspect_session)
+    monkeypatch.setattr(kernel_client.inspect, "signature", signature)
+    monkeypatch.setattr(kernel_client._kernel, "Session", OriginalSession)
+
+    assert kernel_client._kernel_session_accepts_kwarg("driver_name") is (
+        signature_error is None
+    )
+    assert kernel_client._kernel_session_accepts_kwarg("arbitrary_option") is (
+        signature_error is None
+    )
+    signature.assert_called_once_with(OriginalSession)
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", ReplacementSession)
+
+    assert kernel_client._kernel_session_accepts_kwarg("max_connections") is True
+    assert kernel_client._kernel_session_accepts_kwarg("driver_name") is False
+    assert kernel_client._kernel_session_accepts_kwarg("arbitrary_option") is False
+    assert signature.call_count == 2
+    signature.assert_called_with(ReplacementSession)
+
+
+@pytest.mark.parametrize("signature_error", [TypeError, ValueError])
+def test_kernel_session_accepts_kwarg_falls_closed_when_not_introspectable(
+    monkeypatch, signature_error
+):
     """When ``inspect.signature(_kernel.Session)`` raises (a PyO3 class built
     without ``#[pyo3(signature=...)]`` exposes no ``__text_signature__``, so
     ``inspect.signature`` raises ``ValueError``), the gate must fall
@@ -561,11 +1002,12 @@ def test_kernel_session_accepts_kwarg_falls_closed_when_not_introspectable(monke
         def __init__(self, *args, **kwargs):  # pragma: no cover - never called
             pass
 
-    def raise_value_error(_obj):
-        raise ValueError("no signature found for builtin type")
+    signature = MagicMock(
+        side_effect=signature_error("no signature found for builtin type")
+    )
 
     monkeypatch.setattr(kernel_client._kernel, "Session", NonIntrospectableSession)
-    monkeypatch.setattr(kernel_client.inspect, "signature", raise_value_error)
+    monkeypatch.setattr(kernel_client.inspect, "signature", signature)
 
     assert kernel_client._kernel_session_accepts_kwarg("driver_name") is False
 
@@ -589,7 +1031,10 @@ def test_kernel_session_accepts_kwarg_falls_closed_when_not_introspectable(monke
     kwargs = kernel_client._kernel_telemetry_kwargs(
         {"enable_telemetry": True, "telemetry_batch_size": 17}
     )
-    assert kwargs == {}, f"expected no phase-7 kwargs when signature unreadable, got {kwargs}"
+    assert (
+        kwargs == {}
+    ), f"expected no phase-7 kwargs when signature unreadable, got {kwargs}"
+    signature.assert_called_once_with(NonIntrospectableSession)
 
 
 def test_execute_command_forwards_parameters_to_bind_param():
@@ -716,70 +1161,168 @@ def test_execute_command_forwards_row_limit(row_limit):
     stmt.set_row_limit.assert_called_once_with(row_limit)
 
 
-# ---------------------------------------------------------------------------
-# Staging / volume operations — fail loud (not silently no-op)
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("async_op", [False, True])
+def test_execute_command_forwards_lz4_compression_before_dispatch(async_op):
+    client = _make_client()
+    client._kernel_session = MagicMock()
+    cursor = MagicMock(arraysize=100, buffer_size_bytes=1024)
+    cases = [(True, True), (False, False), (0, False)]
+    statements = [MagicMock() for _ in cases]
+    client._kernel_session.statement.side_effect = statements
 
-
-@pytest.mark.parametrize(
-    "operation",
-    [
-        "PUT '/local/f.csv' INTO '/Volumes/c/s/v/f.csv'",
-        "  put '/local/f' into '/Volumes/...'",  # leading ws + lowercase
-        "GET '/Volumes/c/s/v/f' TO '/local/f'",
-        "REMOVE '/Volumes/c/s/v/f'",
-    ],
-)
-def test_staging_operation_raises_not_supported(operation):
-    """Volume/staging PUT/GET/REMOVE must FAIL LOUD on the kernel path
-    (the kernel can't perform the presigned-URL transfer; silently
-    no-opping would make ETL ingest stale/missing data)."""
-    c = _make_client()
-    c._kernel_session = MagicMock()
-    cursor = MagicMock()
-    cursor.arraysize = 100
-    cursor.buffer_size_bytes = 1024
-
-    with pytest.raises(NotSupportedError, match="staging"):
-        c.execute_command(
-            operation=operation,
+    for stmt, (value, expected) in zip(statements, cases):
+        stmt.execute.return_value = MagicMock(
+            statement_id="stmt-id",
+            arrow_schema=MagicMock(return_value=pa.schema([("x", pa.int64())])),
+        )
+        stmt.submit.return_value.statement_id = "stmt-id"
+        client.execute_command(
+            operation="SELECT 1",
             session_id=MagicMock(),
             max_rows=1,
             max_bytes=1,
-            lz4_compression=False,
+            lz4_compression=value,
             cursor=cursor,
-            use_cloud_fetch=False,
+            use_cloud_fetch=True,
             parameters=[],
-            async_op=False,
+            async_op=async_op,
             enforce_embedded_schema_correctness=False,
         )
 
+        dispatch = call.submit() if async_op else call.execute()
+        stmt.set_lz4_compression.assert_called_once_with(expected)
+        assert stmt.set_lz4_compression.call_args.args[0] is expected
+        assert stmt.method_calls.index(call.set_lz4_compression(expected)) < (
+            stmt.method_calls.index(dispatch)
+        )
+
+
+# ---------------------------------------------------------------------------
+# Volume operations
+# ---------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize(
-    "operation, is_staging",
+    "staging_allowed_local_path, paths",
+    [(None, []), ("/data", ["/data"]), (["/a", "/b"], ["/a", "/b"])],
+)
+def test_open_session_passes_volume_allowed_paths_to_kernel(
+    monkeypatch, staging_allowed_local_path, paths
+):
+    captured = {}
+
+    def fake_session(**kw):
+        captured.update(kw)
+        sess = MagicMock()
+        sess.session_id = "sess-id"
+        return sess
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        staging_allowed_local_path=staging_allowed_local_path,
+    )
+
+    c.open_session(session_configuration=None, catalog=None, schema=None)
+
+    assert captured["volume_allowed_paths"] == paths
+
+
+@pytest.mark.parametrize("async_op", [False, True])
+@pytest.mark.parametrize(
+    "make_input_stream, input_bytes",
     [
-        ("PUT '/f' INTO '/v'", True),
-        ("get '/v' to '/f'", True),
-        ("REMOVE '/v'", True),
-        # Comment-prefixed staging ops MUST still be caught — otherwise
-        # they slip into the silent-no-op bug this guard exists to close
-        # (regression: review #1 on PR #825). ETL scripts commonly
-        # prefix statements with comments.
-        ("-- upload the file\nPUT '/f' INTO '/v'", True),
-        ("/* staging */ PUT '/f' INTO '/v'", True),
-        ("/* c1 */\n  -- c2\n  get '/v' to '/f'", True),  # mixed, multiple
-        ("   \n\t PUT '/f' INTO '/v'", True),  # leading whitespace only
-        ("SELECT 'GET' AS x", False),  # word appears but not leading verb
-        ("SELECT * FROM puts", False),
-        ("-- PUT in a comment\nSELECT 1", False),  # verb only in comment
-        ("/* PUT */ SELECT 1", False),
-        ("INSERT INTO t VALUES (1)", False),
-        ("", False),
-        ("-- just a comment", False),  # comment only, no statement
+        (lambda: None, None),
+        (lambda: io.BytesIO(b"\x00bytes"), b"\x00bytes"),
+        (lambda: io.StringIO("text"), b"text"),
     ],
 )
-def test_is_staging_statement(operation, is_staging):
-    assert kernel_client._is_staging_statement(operation) is is_staging
+def test_execute_command_sets_volume_input_before_dispatch(
+    make_input_stream, input_bytes, async_op
+):
+    client = _make_client()
+    client._kernel_session = MagicMock()
+    stmt = client._kernel_session.statement.return_value
+    stmt.execute.return_value = MagicMock(
+        statement_id="stmt-id",
+        arrow_schema=MagicMock(return_value=pa.schema([("x", pa.int64())])),
+    )
+    stmt.submit.return_value.statement_id = "stmt-id"
+
+    client.execute_command(
+        operation="PUT '__input_stream__' INTO '/Volumes/c/s/v/f'",
+        session_id=MagicMock(),
+        max_rows=1,
+        max_bytes=1,
+        lz4_compression=False,
+        cursor=MagicMock(arraysize=100, buffer_size_bytes=1024),
+        use_cloud_fetch=True,
+        parameters=[],
+        async_op=async_op,
+        enforce_embedded_schema_correctness=False,
+        input_stream=make_input_stream(),
+    )
+
+    dispatch = call.submit() if async_op else call.execute()
+    if input_bytes is None:
+        stmt.set_volume_input.assert_not_called()
+    else:
+        upload = call.set_volume_input(input_bytes)
+        assert stmt.method_calls.index(upload) < stmt.method_calls.index(dispatch)
+
+
+def _execute_sync(client, operation, cursor=None, input_stream=None):
+    return client.execute_command(
+        operation=operation,
+        session_id=MagicMock(),
+        max_rows=1,
+        max_bytes=1,
+        lz4_compression=False,
+        cursor=cursor or MagicMock(arraysize=100, buffer_size_bytes=1024),
+        use_cloud_fetch=True,
+        parameters=[],
+        async_op=False,
+        enforce_embedded_schema_correctness=False,
+        input_stream=input_stream,
+    )
+
+
+def test_execute_command_reads_input_stream_only_for_a_stream_put():
+    client = _make_client()
+    client._kernel_session = MagicMock()
+    stmt = client._kernel_session.statement.return_value
+    stmt.execute.return_value = MagicMock(
+        statement_id="stmt-id",
+        arrow_schema=MagicMock(return_value=pa.schema([("x", pa.int64())])),
+    )
+    stream = io.BytesIO(b"bytes")
+
+    _execute_sync(client, "SELECT 1", input_stream=stream)
+
+    stmt.set_volume_input.assert_not_called()
+    assert stream.tell() == 0
+
+
+def test_execute_command_rewinds_input_stream_when_execute_fails():
+    client = _make_client()
+    client._kernel_session = MagicMock()
+    stmt = client._kernel_session.statement.return_value
+    stmt.execute.side_effect = RuntimeError("volume not found")
+    stream = io.BytesIO(b"xbytes")
+    stream.seek(1)
+
+    with pytest.raises(OperationalError):
+        _execute_sync(
+            client,
+            "PUT '__input_stream__' INTO '/Volumes/c/s/v/f'",
+            input_stream=stream,
+        )
+
+    stmt.set_volume_input.assert_called_once_with(b"bytes")
+    assert stream.tell() == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1025,6 +1568,25 @@ def test_get_query_state_returns_succeeded_when_server_404s():
     assert c.get_query_state(cid) == CommandState.SUCCEEDED
 
 
+@pytest.mark.parametrize("read_result", [False, True], ids=["status", "result"])
+def test_independent_async_read_requires_reader_api(read_result):
+    c = _make_client()
+    c._kernel_session = MagicMock()
+    owner = MagicMock(spec=["status", "await_result"])
+    cid = CommandId.from_sea_statement_id("tracked-async")
+    c._async_handles[cid.guid] = owner
+    c._async_result_stream_started.add(cid.guid)
+
+    with pytest.raises(NotSupportedError, match="newer databricks-sql-kernel"):
+        if read_result:
+            c.get_execution_result(cid, cursor=MagicMock())
+        else:
+            c.get_query_state(cid)
+
+    c._kernel_session.attach_async_statement.assert_not_called()
+    assert c._async_handles[cid.guid] is owner
+
+
 def test_get_query_state_returns_closed_from_server():
     """A closed-but-not-yet-GC'd async command: the server still answers
     GetStatementStatus with state=CLOSED (200), which flows through the
@@ -1064,19 +1626,19 @@ def test_get_query_state_uses_retained_owning_handle_before_result_stream():
     handle.status.assert_called_once_with()
 
 
-def test_get_query_state_concurrent_poll_routes_to_attach_by_id():
+def test_get_query_state_concurrent_poll_uses_reader():
     """A second concurrent poll of the same async id (while the first
     poll's owning-handle status() is in flight, before result streaming
-    is claimed) falls back to attach-by-id rather than racing status()
+    is claimed) derives a reader rather than racing status()
     on the shared owning handle. The owning-handle reservation is
     released once the first poll returns, so a later serial poll takes
     the owning-handle path again."""
     c = _make_client()
     c._kernel_session = MagicMock()
     owning_handle = MagicMock()
-    attached_handle = MagicMock()
-    attached_handle.status.return_value = ("Running", None)
-    c._kernel_session.attach_async_statement.return_value = attached_handle
+    reader = MagicMock()
+    reader.status.return_value = ("Running", None)
+    owning_handle.reader.return_value = reader
     cid = CommandId.from_sea_statement_id("async-status-concurrent")
     c._async_handles[cid.guid] = owning_handle
 
@@ -1087,30 +1649,30 @@ def test_get_query_state_concurrent_poll_routes_to_attach_by_id():
         # A concurrent poll arriving while this one holds the reservation
         # must not touch the owning handle.
         reentrant_state["state"] = c.get_query_state(cid)
+        assert cid.guid in c._async_status_in_flight
         return ("Running", None)
 
     owning_handle.status.side_effect = owning_status
 
     assert c.get_query_state(cid) == CommandState.RUNNING
-    # The re-entrant (concurrent) poll fell back to attach-by-id.
+    # The re-entrant (concurrent) poll uses a reader derived from the owner.
     assert reentrant_state["state"] == CommandState.RUNNING
-    c._kernel_session.attach_async_statement.assert_called_once_with(
-        "async-status-concurrent"
-    )
+    owning_handle.reader.assert_called_once_with()
+    c._kernel_session.attach_async_statement.assert_not_called()
     owning_handle.status.assert_called_once_with()
     # Reservation released after the first poll returns.
     assert cid.guid not in c._async_status_in_flight
 
 
-def test_get_query_state_attaches_by_id_after_result_stream_started():
+def test_get_query_state_uses_reader_after_result_stream_started():
     """Once get_execution_result has claimed the owning handle for result
-    streaming, status polling falls back to attach-by-id."""
+    streaming, status polling derives a reader."""
     c = _make_client()
     c._kernel_session = MagicMock()
     owning_handle = MagicMock()
-    attached_handle = MagicMock()
-    attached_handle.status.return_value = ("Succeeded", None)
-    c._kernel_session.attach_async_statement.return_value = attached_handle
+    reader = MagicMock()
+    reader.status.return_value = ("Succeeded", None)
+    owning_handle.reader.return_value = reader
     cid = CommandId.from_sea_statement_id("async-status-attached")
     c._async_handles[cid.guid] = owning_handle
     c._async_result_stream_started.add(cid.guid)
@@ -1118,13 +1680,13 @@ def test_get_query_state_attaches_by_id_after_result_stream_started():
     assert c.get_query_state(cid) == CommandState.SUCCEEDED
 
     owning_handle.status.assert_not_called()
-    c._kernel_session.attach_async_statement.assert_called_once_with(
-        "async-status-attached"
-    )
-    attached_handle.status.assert_called_once_with()
+    owning_handle.reader.assert_called_once_with()
+    c._kernel_session.attach_async_statement.assert_not_called()
+    reader.status.assert_called_once_with()
 
 
-def test_get_execution_result_uses_retained_owning_handle_first():
+@pytest.mark.parametrize("count", [7, 0, None])
+def test_get_execution_result_uses_retained_owning_handle_first(count):
     """The first in-process result fetch uses the retained submitting
     handle so the kernel finalizes the original async statement telemetry."""
     c = _make_client()
@@ -1132,7 +1694,13 @@ def test_get_execution_result_uses_retained_owning_handle_first():
     fake_stream = MagicMock()
     fake_stream.arrow_schema.return_value = pa.schema([("n", pa.int64())])
     handle = MagicMock()
-    handle.await_result.return_value = fake_stream
+    del handle.num_modified_rows
+
+    def await_result():
+        handle.num_modified_rows = count
+        return fake_stream
+
+    handle.await_result.side_effect = await_result
     cursor = MagicMock()
     cursor.arraysize = 100
     cursor.buffer_size_bytes = 1024
@@ -1143,6 +1711,8 @@ def test_get_execution_result_uses_retained_owning_handle_first():
     rs = c.get_execution_result(cid, cursor=cursor)
 
     assert rs is not None
+    assert rs.num_modified_rows == count
+    fake_stream.fetch_next_batch.assert_not_called()
     c._kernel_session.attach_async_statement.assert_not_called()
     handle.await_result.assert_called_once_with()
     assert cid.guid in c._async_result_stream_started
@@ -1155,6 +1725,7 @@ def test_get_execution_result_attaches_by_id_when_no_retained_handle():
     fake_stream = MagicMock()
     fake_stream.arrow_schema.return_value = pa.schema([("n", pa.int64())])
     handle = _attach_returns(c, await_result=fake_stream)
+    handle.num_modified_rows = 7
     cursor = MagicMock()
     cursor.arraysize = 100
     cursor.buffer_size_bytes = 1024
@@ -1163,6 +1734,7 @@ def test_get_execution_result_attaches_by_id_when_no_retained_handle():
     rs = c.get_execution_result(cid, cursor=cursor)
 
     assert rs is not None
+    assert rs.num_modified_rows == 7
     c._kernel_session.attach_async_statement.assert_called_once_with("async-1")
     handle.await_result.assert_called_once_with()
 
@@ -1185,12 +1757,12 @@ def test_get_execution_result_owning_handle_failure_can_retry_owning_handle():
     c._kernel_session.attach_async_statement.assert_not_called()
 
 
-def test_get_execution_result_construction_failure_retains_marker_and_attaches_by_id():
+def test_get_execution_result_construction_failure_retains_marker_and_uses_reader():
     """If the owning handle's ``await_result()`` succeeds but result-set
     construction then raises, the ``_async_result_stream_started`` marker
     is deliberately left set (the owning stream may be partially
     consumed, so re-awaiting it is unsafe). A subsequent call must route
-    through the attach-by-id fallback rather than re-awaiting the owning
+    through the derived reader fallback rather than re-awaiting the owning
     handle."""
     c = _make_client()
     c._kernel_session = MagicMock()
@@ -1211,13 +1783,14 @@ def test_get_execution_result_construction_failure_retains_marker_and_attaches_b
     owning_handle.await_result.assert_called_once_with()
     c._kernel_session.attach_async_statement.assert_not_called()
 
-    # A retry now attaches by id (fresh stream) instead of re-awaiting
+    # A retry derives a reader (fresh stream) instead of re-awaiting
     # the partially-consumed owning handle.
     retry_stream = MagicMock()
     retry_stream.arrow_schema.return_value = pa.schema([("n", pa.int64())])
-    attached_handle = MagicMock()
-    attached_handle.await_result.return_value = retry_stream
-    c._kernel_session.attach_async_statement.return_value = attached_handle
+    reader = MagicMock()
+    reader.await_result.return_value = retry_stream
+    reader.num_modified_rows = 0
+    owning_handle.reader.return_value = reader
     cursor = MagicMock()
     cursor.arraysize = 100
     cursor.buffer_size_bytes = 1024
@@ -1225,10 +1798,10 @@ def test_get_execution_result_construction_failure_retains_marker_and_attaches_b
     rs = c.get_execution_result(cid, cursor=cursor)
 
     assert rs is not None
-    c._kernel_session.attach_async_statement.assert_called_once_with(
-        "async-construct-fail"
-    )
-    attached_handle.await_result.assert_called_once_with()
+    assert rs.num_modified_rows == 0
+    owning_handle.reader.assert_called_once_with()
+    c._kernel_session.attach_async_statement.assert_not_called()
+    reader.await_result.assert_called_once_with()
     # The owning handle was not re-awaited on the retry.
     owning_handle.await_result.assert_called_once_with()
 
@@ -1306,11 +1879,60 @@ def test_get_query_state_returns_state_when_no_failure():
 # ---------------------------------------------------------------------------
 
 
-def test_max_download_threads_is_nonzero():
-    """Property is consulted by Thrift code paths that don't run for
-    ``use_kernel=True``; a non-zero default avoids divide-by-zero."""
-    c = _make_client()
-    assert c.max_download_threads > 0
+@pytest.mark.parametrize(
+    "threads, override",
+    [
+        (1, None),
+        (4, None),
+        (10, None),
+        (1000, None),
+        (10**100, None),
+        (4, "cloudfetch_max_chunks_in_memory"),
+        (4, "CLOUDFETCH_MAX_CHUNKS_IN_MEMORY"),
+    ],
+)
+def test_max_download_threads_configures_kernel(monkeypatch, threads, override):
+    captured = {}
+
+    def fake_session(**options):
+        captured.update(options)
+        return MagicMock(session_id="sess-id")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    client = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        max_download_threads=threads,
+    )
+    configuration = {"TIMEZONE": "UTC"}
+    if override:
+        configuration[override] = "2"
+    original = dict(configuration)
+    client.open_session(configuration, catalog=None, schema=None)
+    expected = (
+        original
+        if override
+        else {**original, "cloudfetch_max_chunks_in_memory": str(min(threads, 256))}
+    )
+    assert captured["session_conf"] == expected
+    assert configuration == original
+    assert client.max_download_threads == threads
+
+
+@pytest.mark.parametrize("threads", [0, -1, None, "4", 1.5, True])
+def test_max_download_threads_rejects_invalid_values(threads):
+    with pytest.raises(
+        ValueError, match="max_download_threads must be a positive integer"
+    ):
+        kernel_client.KernelDatabricksClient(
+            server_hostname="example.cloud.databricks.com",
+            http_path="/sql/1.0/warehouses/abc",
+            auth_provider=AccessTokenAuthProvider("dapi-test"),
+            ssl_options=None,
+            max_download_threads=threads,
+        )
 
 
 def test_synthetic_command_id_is_uuid_shaped():
@@ -1459,13 +2081,13 @@ def test_kernel_error_during_result_set_construction_is_mapped():
 
 
 # ---------------------------------------------------------------------------
-# get_execution_result uses the owning handle once, then attach-by-id
+# get_execution_result uses the owning handle once, then derived readers
 # ---------------------------------------------------------------------------
 
 
 def test_get_execution_result_is_re_callable():
     """The first result fetch uses the owning handle for telemetry; a
-    second fetch for the same async command re-attaches by id so
+    second fetch for the same async command derives a reader so
     Thrift-parity re-fetch still works."""
     c = _make_client()
     c._kernel_session = MagicMock()
@@ -1473,9 +2095,9 @@ def test_get_execution_result_is_re_callable():
     fake_stream.arrow_schema.return_value = pa.schema([("n", pa.int64())])
     owning_handle = MagicMock()
     owning_handle.await_result.return_value = fake_stream
-    attached_handle = MagicMock()
-    attached_handle.await_result.return_value = fake_stream
-    c._kernel_session.attach_async_statement.return_value = attached_handle
+    reader = MagicMock()
+    reader.await_result.return_value = fake_stream
+    owning_handle.reader.return_value = reader
     cid = CommandId.from_sea_statement_id("async-recall-twice")
     c._async_handles[cid.guid] = owning_handle
     cursor = MagicMock()
@@ -1487,10 +2109,9 @@ def test_get_execution_result_is_re_callable():
 
     assert rs1 is not None and rs2 is not None
     owning_handle.await_result.assert_called_once_with()
-    c._kernel_session.attach_async_statement.assert_called_once_with(
-        "async-recall-twice"
-    )
-    attached_handle.await_result.assert_called_once_with()
+    owning_handle.reader.assert_called_once_with()
+    c._kernel_session.attach_async_statement.assert_not_called()
+    reader.await_result.assert_called_once_with()
 
 
 # ---------------------------------------------------------------------------
@@ -1535,7 +2156,7 @@ def _make_tables_stream() -> MagicMock:
 
 def test_get_tables_forwards_table_types_to_kernel():
     """``table_types`` is forwarded verbatim to the kernel's
-    ``list_tables`` (which filters case-insensitively) — the
+    ``list_tables`` (which filters case-sensitively) — the
     connector no longer drains + refilters client-side. The stream
     flows back through the normal ``KernelResultSet`` path unchanged."""
     c = _make_client()
@@ -1810,6 +2431,102 @@ def test_sync_execute_leaves_rowcount_default_when_num_modified_rows_none():
 # ---------------------------------------------------------------------------
 # Metadata filter semantics
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"escape_catalog_name": False}, {"escape_catalog_name": True}],
+    ids=["default", "disabled", "enabled"],
+)
+@pytest.mark.parametrize(
+    "method, filters, kernel_filters",
+    [
+        ("schemas", {"schema_name": "schema_%"}, {"schema_pattern": "schema_%"}),
+        (
+            "tables",
+            {
+                "schema_name": "schema_%",
+                "table_name": "table_%",
+                "table_types": ["TABLE"],
+            },
+            {
+                "schema_pattern": "schema_%",
+                "table_pattern": "table_%",
+                "table_types": ["TABLE"],
+            },
+        ),
+        (
+            "columns",
+            {
+                "schema_name": "schema_%",
+                "table_name": "table_%",
+                "column_name": "column_%",
+            },
+            {
+                "schema_pattern": "schema_%",
+                "table_pattern": "table_%",
+                "column_pattern": "column_%",
+            },
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "catalog_name, escaped",
+    [
+        (None, None),
+        ("", ""),
+        ("%", "%"),
+        ("*", "*"),
+        ("simple", "simple"),
+        ("my_catalog", r"my\_catalog"),
+        ("a_b_c", r"a\_b\_c"),
+        (r"my\_catalog", r"my\_catalog"),
+        (r"a\_b_c%", r"a\_b\_c%"),
+        # Match JDBC: preserve the final \_ pair regardless of backslash parity.
+        pytest.param(
+            r"my\\_cat_tail",
+            r"my\\_cat\_tail",
+            id="jdbc-even-backslash-run",
+        ),
+        pytest.param(
+            r"my\\\_cat_tail",
+            r"my\\\_cat\_tail",
+            id="jdbc-odd-backslash-run",
+        ),
+    ],
+)
+def test_metadata_catalog_escaping(
+    monkeypatch, options, method, filters, kernel_filters, catalog_name, escaped
+):
+    from databricks import sql
+
+    kernel_session = MagicMock()
+    kernel_session.session_id = "session-id"
+    rpc = getattr(kernel_session.metadata.return_value, f"list_{method}")
+    rpc.return_value = _stream_with_schema()
+    monkeypatch.setattr(
+        kernel_client._kernel, "Session", lambda **kwargs: kernel_session
+    )
+
+    with sql.connect(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        access_token="test-token",
+        use_kernel=True,
+        enable_telemetry=False,
+        **options,
+    ) as connection:
+        cursor = connection.cursor()
+        assert getattr(cursor, method)(catalog_name=catalog_name, **filters) is cursor
+
+    expected = (
+        escaped
+        if method == "tables" and options.get("escape_catalog_name", False)
+        else catalog_name
+    )
+    if expected in ("%", "*"):
+        expected = None
+    rpc.assert_called_once_with(catalog=expected, **kernel_filters)
 
 
 @pytest.mark.parametrize("catalog_wildcard", ["%", "*"])

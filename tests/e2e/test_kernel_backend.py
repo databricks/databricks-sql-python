@@ -21,7 +21,13 @@ Run from the connector repo root:
 
 from __future__ import annotations
 
+import hashlib
+import io
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import select
+import socket
 import sys
+import threading
 from uuid import uuid4
 
 import pytest
@@ -30,8 +36,8 @@ import databricks.sql as sql
 from databricks.sql.backend.types import CommandState
 from databricks.sql.exc import (
     DatabaseError,
-    NotSupportedError,
     OperationalError,
+    ProgrammingError,
     ServerOperationError,
 )
 
@@ -134,6 +140,87 @@ def conn(kernel_conn_params):
         yield c
     finally:
         c.close()
+
+
+@pytest.fixture
+def workspace_only_proxy(kernel_conn_params, monkeypatch):
+    connections = {"workspace": 0, "blocked": 0}
+    workspace = kernel_conn_params["server_hostname"] + ":443"
+    stopping = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            self.close_connection = True
+            if self.path != workspace:
+                connections["blocked"] += 1
+                self.send_error(403)
+                return
+            with socket.create_connection(
+                (kernel_conn_params["server_hostname"], 443), timeout=30
+            ) as upstream:
+                connections["workspace"] += 1
+                self.send_response(200)
+                self.end_headers()
+                while not stopping.is_set():
+                    ready, _, _ = select.select([self.connection, upstream], [], [], 1)
+                    for source in ready:
+                        data = source.recv(65536)
+                        if not data:
+                            return
+                        target = (
+                            upstream if source is self.connection else self.connection
+                        )
+                        target.sendall(data)
+
+        def log_message(self, *_args):
+            pass
+
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+    thread.start()
+    for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.server_port}")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "")
+    try:
+        yield connections
+    finally:
+        stopping.set()
+        proxy.shutdown()
+        proxy.server_close()
+        thread.join()
+
+
+def test_cloudfetch_disabled_returns_complete_large_result(
+    kernel_conn_params, workspace_only_proxy
+):
+    from databricks.sql.backend.kernel.client import KernelDatabricksClient
+
+    with sql.connect(**kernel_conn_params, use_cloud_fetch=False) as connection:
+        assert isinstance(connection.session.backend, KernelDatabricksClient)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT id, sha2(CAST(id AS STRING), 512) AS payload "
+                "FROM range(250000) ORDER BY id"
+            )
+            count = 0
+            payload_bytes = 0
+            digest = hashlib.sha256()
+            while rows := cursor.fetchmany(8192):
+                for identity, payload in rows:
+                    assert identity == count
+                    assert payload == hashlib.sha512(str(identity).encode()).hexdigest()
+                    payload_bytes += len(payload)
+                    digest.update(f"{identity}\t{payload}\n".encode())
+                    count += 1
+            assert count == 250000
+            assert payload_bytes == 32000000
+            assert digest.hexdigest() == (
+                "a25ada4c6c476b53e97eb6e8a945e9ce4c14cc432c7ad672dc6fb607d660c86a"
+            )
+
+    assert workspace_only_proxy["workspace"] > 0
+    assert workspace_only_proxy["blocked"] == 0
 
 
 def test_connect_with_use_kernel_opens_a_session(conn):
@@ -383,12 +470,12 @@ def test_columns_with_empty_string_filter_matches_nothing(conn, empty_filter):
         assert cur.fetchall() == []
 
 
-def test_tables_table_types_filter_is_case_insensitive(conn):
-    """Lowercase ``table_types=['view']`` / uppercase ``['TABLE']``
-    each match the right object regardless of case — locks the
-    kernel-side case-insensitive ``table_types`` match (batch-3 kernel
-    B2) end-to-end plus the connector drain removal (the filter now
-    runs kernel-side, not client-side).
+def test_tables_table_types_filter_is_case_sensitive(conn):
+    """Table types match exact case, consistent with Thrift.
+
+    Uppercase ``['VIEW']`` / ``['TABLE']`` match the corresponding
+    object; lowercase and mixed-case values match no objects. The
+    kernel applies the filter to values forwarded by the connector.
 
     Self-contained: creates a table + a view over it in the session's
     default (writable) schema, scopes the lookup to a unique name
@@ -411,12 +498,12 @@ def test_tables_table_types_filter_is_case_insensitive(conn):
                 ni, ti = cols.index("TABLE_NAME"), cols.index("TABLE_TYPE")
                 return {(r[ni], r[ti]) for r in rows}
 
-            # Lowercase 'view' must match the VIEW (and only it).
+            # Uppercase 'VIEW' must match the VIEW (and only it).
             cur.tables(
                 catalog_name=cat,
                 schema_name=sch,
                 table_name=name_pat,
-                table_types=["view"],
+                table_types=["VIEW"],
             )
             assert _names_and_types() == {(vw, "VIEW")}
 
@@ -428,6 +515,16 @@ def test_tables_table_types_filter_is_case_insensitive(conn):
                 table_types=["TABLE"],
             )
             assert _names_and_types() == {(tbl, "TABLE")}
+
+            # Lowercase and mixed-case requests must not match either type.
+            for table_type in ("view", "View", "table", "Table"):
+                cur.tables(
+                    catalog_name=cat,
+                    schema_name=sch,
+                    table_name=name_pat,
+                    table_types=[table_type],
+                )
+                assert _names_and_types() == set(), table_type
         finally:
             cur.execute(f"DROP VIEW IF EXISTS {vw}")
             cur.execute(f"DROP TABLE IF EXISTS {tbl}")
@@ -767,28 +864,81 @@ def test_scientific_notation_decimal_parameter_binds(conn):
         assert int(cur.fetchall()[0][0]) == 100
 
 
-# ── Staging / volume — fail loud, not silent no-op ────────────────
+# ── Volume PUT / GET / REMOVE ─────────────────────────────────────
 
 
-def test_staging_put_raises_not_supported(conn):
-    """A PUT (volume/staging) statement fails loud on the kernel path
-    rather than silently no-opping (which would make ETL ingest
-    stale/missing data). (CUJ-gap audit)"""
-    with conn.cursor() as cur:
-        with pytest.raises(NotSupportedError, match="staging"):
-            cur.execute("PUT '/tmp/x.csv' INTO '/Volumes/main/default/v/x.csv'")
+def _volume_path(catalog, schema):
+    return f"/Volumes/{catalog}/{schema}/e2etests/kernel_{uuid4().hex[:8]}.csv"
 
 
-def test_comment_prefixed_staging_put_raises_not_supported(conn):
-    """A comment-prefixed staging op (common in ETL scripts) must also
-    fail loud — the leading-verb detection strips SQL comments first, so
-    it can't slip past into the silent-no-op bug (PR #825 review #1)."""
-    with conn.cursor() as cur:
-        with pytest.raises(NotSupportedError, match="staging"):
-            cur.execute(
-                "-- upload the daily extract\n"
-                "PUT '/tmp/x.csv' INTO '/Volumes/main/default/v/x.csv'"
+def test_volume_put_get_remove(kernel_conn_params, catalog, schema, tmp_path):
+    source = tmp_path / "source.csv"
+    source.write_bytes(b"id\n1\n")
+    target = tmp_path / "target.csv"
+    volume_path = _volume_path(catalog, schema)
+    with sql.connect(
+        **kernel_conn_params, staging_allowed_local_path=str(tmp_path)
+    ) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(f"PUT '{source}' INTO '{volume_path}' OVERWRITE")
+            cursor.execute(f"GET '{volume_path}' TO '{target}'")
+            assert target.read_bytes() == b"id\n1\n"
+            cursor.execute(f"REMOVE '{volume_path}'")
+            with pytest.raises(OperationalError):
+                cursor.execute(f"GET '{volume_path}' TO '{tmp_path / 'gone.csv'}'")
+
+
+def test_volume_put_from_input_stream(kernel_conn_params, catalog, schema, tmp_path):
+    target = tmp_path / "target.bin"
+    volume_path = _volume_path(catalog, schema)
+    with sql.connect(
+        **kernel_conn_params, staging_allowed_local_path=str(tmp_path)
+    ) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"PUT '__input_stream__' INTO '{volume_path}'",
+                input_stream=io.BytesIO(b"\x00streamed"),
             )
+            try:
+                cursor.execute(f"GET '{volume_path}' TO '{target}'")
+            finally:
+                cursor.execute(f"REMOVE '{volume_path}'")
+    assert target.read_bytes() == b"\x00streamed"
+
+
+def test_volume_get_runs_when_another_connection_fetches_it(
+    kernel_conn_params, catalog, schema, tmp_path
+):
+    source = tmp_path / "source.csv"
+    source.write_bytes(b"id\n1\n")
+    target = tmp_path / "target.csv"
+    volume_path = _volume_path(catalog, schema)
+    params = dict(kernel_conn_params, staging_allowed_local_path=str(tmp_path))
+    with sql.connect(**params) as submitter, sql.connect(**params) as fetcher:
+        with submitter.cursor() as cursor:
+            cursor.execute(f"PUT '{source}' INTO '{volume_path}' OVERWRITE")
+            try:
+                cursor.execute_async(f"GET '{volume_path}' TO '{target}'")
+                with fetcher.cursor() as resumer:
+                    resumer.active_command_id = cursor.active_command_id
+                    resumer.get_async_execution_result()
+            finally:
+                cursor.execute(f"REMOVE '{volume_path}'")
+    assert target.read_bytes() == b"id\n1\n"
+
+
+def test_volume_put_outside_allowed_path_raises(
+    kernel_conn_params, catalog, schema, tmp_path
+):
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    source = tmp_path / "source.csv"
+    source.write_bytes(b"id\n1\n")
+    with sql.connect(
+        **kernel_conn_params, staging_allowed_local_path=str(allowed)
+    ) as connection:
+        with connection.cursor() as cursor, pytest.raises(ProgrammingError):
+            cursor.execute(f"PUT '{source}' INTO '{_volume_path(catalog, schema)}'")
 
 
 # ── Error fidelity — diagnostic-info reaches .context ─────────────

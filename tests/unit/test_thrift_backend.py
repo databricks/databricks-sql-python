@@ -1,9 +1,11 @@
 from collections import OrderedDict
 from decimal import Decimal
+from io import BytesIO
 import itertools
+import logging
 import unittest
 import pytest
-from unittest.mock import patch, MagicMock, Mock
+from unittest.mock import patch, MagicMock, Mock, sentinel
 from ssl import CERT_NONE, CERT_REQUIRED
 from urllib3 import HTTPSConnectionPool
 
@@ -21,6 +23,13 @@ from databricks.sql.backend.thrift_backend import ThriftDatabricksClient
 from databricks.sql.result_set import ResultSet, ThriftResultSet
 from databricks.sql.backend.types import CommandId, CommandState, SessionId, BackendType
 
+try:
+    from thrift.protocol import fastbinary  # noqa: F401
+
+    _HAS_THRIFT_FASTBINARY = True
+except ImportError:
+    _HAS_THRIFT_FASTBINARY = False
+
 
 def retry_policy_factory():
     return {  # (type, default, min, max)
@@ -30,6 +39,108 @@ def retry_policy_factory():
         "_retry_stop_after_attempts_duration": (float, 900, None, None),
         "_retry_delay_default": (float, 5, 1, 60),
     }
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"escape_catalog_name": False}, {"escape_catalog_name": True}],
+    ids=["default", "disabled", "enabled"],
+)
+@pytest.mark.parametrize(
+    "method, rpc_name, filters",
+    [
+        ("schemas", "GetSchemas", {"schema_name": "schema_%"}),
+        (
+            "tables",
+            "GetTables",
+            {
+                "schema_name": "schema_%",
+                "table_name": "table_%",
+                "table_types": ["TABLE"],
+            },
+        ),
+        (
+            "columns",
+            "GetColumns",
+            {
+                "schema_name": "schema_%",
+                "table_name": "table_%",
+                "column_name": "column_%",
+            },
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "catalog_name, escaped",
+    [
+        (None, None),
+        ("", ""),
+        ("%", "%"),
+        ("*", "*"),
+        ("simple", "simple"),
+        ("my_catalog", r"my\_catalog"),
+        ("a_b_c", r"a\_b\_c"),
+        (r"my\_catalog", r"my\_catalog"),
+        (r"a\_b_c%", r"a\_b\_c%"),
+        # Match JDBC: preserve the final \_ pair regardless of backslash parity.
+        pytest.param(
+            r"my\\_cat_tail",
+            r"my\\_cat\_tail",
+            id="jdbc-even-backslash-run",
+        ),
+        pytest.param(
+            r"my\\\_cat_tail",
+            r"my\\\_cat\_tail",
+            id="jdbc-odd-backslash-run",
+        ),
+    ],
+)
+def test_metadata_catalog_escaping(
+    options, method, rpc_name, filters, catalog_name, escaped
+):
+    with (
+        patch(
+            "databricks.sql.backend.thrift_backend.TCLIService.Client", autospec=True
+        ) as client_class,
+        patch("databricks.sql.result_set.ThriftResultSet"),
+        patch.object(
+            ThriftDatabricksClient,
+            "_handle_execute_response",
+            return_value=(Mock(), False),
+        ),
+    ):
+        rpc_client = client_class.return_value
+        rpc_client.OpenSession.return_value = ThriftBackendTestSuite.open_session_resp
+        rpc = getattr(rpc_client, rpc_name)
+        rpc.return_value = Mock(
+            status=ThriftBackendTestSuite.okay_status, directResults=None
+        )
+
+        with databricks.sql.connect(
+            server_hostname="example.cloud.databricks.com",
+            http_path="/sql/1.0/warehouses/abc",
+            access_token="test-token",
+            enable_telemetry=False,
+            **options,
+        ) as connection:
+            cursor = connection.cursor()
+            assert (
+                getattr(cursor, method)(catalog_name=catalog_name, **filters) is cursor
+            )
+
+        request = rpc.call_args.args[0]
+        expected = (
+            escaped if options.get("escape_catalog_name", False) else catalog_name
+        )
+        assert request.catalogName == expected
+        for arg, value in filters.items():
+            thrift_field = {
+                "schema_name": "schemaName",
+                "table_name": "tableName",
+                "column_name": "columnName",
+                "table_types": "tableTypes",
+            }[arg]
+            assert getattr(request, thrift_field) == value
 
 
 @pytest.mark.skipif(pyarrow is None, reason="PyArrow is not installed")
@@ -110,6 +221,64 @@ class ThriftBackendTestSuite(unittest.TestCase):
         thrift_backend._create_arrow_table = MagicMock()
         thrift_backend._create_arrow_table.return_value = (MagicMock(), Mock())
         return thrift_backend
+
+    @patch("databricks.sql.backend.thrift_backend.ThriftResultSet")
+    @patch("databricks.sql.backend.thrift_backend.TCLIService.Client", autospec=True)
+    def test_async_result_rowcount(self, tcli_service_class, result_set):
+        for state, count, expected_count, polled in [
+            (ttypes.TOperationState.FINISHED_STATE, 7, 7, True),
+            (ttypes.TOperationState.FINISHED_STATE, 0, 0, True),
+            (ttypes.TOperationState.FINISHED_STATE, None, None, True),
+            (ttypes.TOperationState.FINISHED_STATE, 7, 7, False),
+            (ttypes.TOperationState.RUNNING_STATE, 7, None, False),
+        ]:
+            with self.subTest(state=state, count=count, polled=polled):
+                backend = self._make_fake_thrift_backend()
+                backend._poll_for_status = Mock(
+                    return_value=ttypes.TGetOperationStatusResp(
+                        status=self.okay_status,
+                        operationState=state,
+                        numModifiedRows=count,
+                    )
+                )
+                backend.make_request = Mock(
+                    return_value=Mock(
+                        resultSetMetadata=self.metadata_resp,
+                        results=sentinel.counter_rows,
+                        hasMoreRows=False,
+                    )
+                )
+                cid = CommandId.from_thrift_handle(self.operation_handle)
+                if polled:
+                    self.assertEqual(
+                        backend.get_query_state(cid), CommandState.SUCCEEDED
+                    )
+                backend.get_execution_result(cid, Mock())
+
+                backend._poll_for_status.assert_called_once_with(cid.to_thrift_handle())
+                response = result_set.call_args.kwargs["execute_response"]
+                self.assertEqual(response.num_modified_rows, expected_count)
+                self.assertIs(
+                    result_set.call_args.kwargs["t_row_set"], sentinel.counter_rows
+                )
+
+    @patch("databricks.sql.backend.thrift_backend.TCLIService.Client", autospec=True)
+    def test_async_result_checks_status_before_fetch(self, tcli_service_class):
+        backend = self._make_fake_thrift_backend()
+        backend._poll_for_status = Mock(
+            return_value=ttypes.TGetOperationStatusResp(
+                status=self.okay_status,
+                operationState=ttypes.TOperationState.ERROR_STATE,
+                errorMessage="async operation failed",
+            )
+        )
+        backend.make_request = Mock()
+        cid = CommandId.from_thrift_handle(self.operation_handle)
+
+        with self.assertRaises(ServerOperationError):
+            backend.get_execution_result(cid, Mock())
+
+        backend.make_request.assert_not_called()
 
     def test_hive_schema_to_arrow_schema_preserves_column_names(self):
         columns = [
@@ -203,6 +372,377 @@ class ThriftBackendTestSuite(unittest.TestCase):
         t_http_client_class.return_value.setCustomHeaders.assert_called_with(
             {"header": "value"}
         )
+
+    @patch("databricks.sql.auth.thrift_http_client.THttpClient")
+    def test_binary_protocol_preserves_unbounded_string_and_container_limits(
+        self, t_http_client_class
+    ):
+        """thrift>=0.25.0 changed TBinaryProtocol's default string_length_limit
+        from unbounded (None) to ~15.6 MiB (DEFAULT_STRING_LENGTH_LIMIT) as part
+        of its CVE-2026-85494 fix. The connector must pass these limits through
+        explicitly so a thrift upgrade cannot silently cap -- or regress -- the
+        size of result data (e.g. inline Arrow batches) it can read, since the
+        connector already governs its own result size via buffer_size_bytes.
+        """
+        import thrift.protocol.TBinaryProtocol
+
+        with patch(
+            "thrift.protocol.TBinaryProtocol.TBinaryProtocolAccelerated"
+        ) as mock_protocol_class:
+            ThriftDatabricksClient(
+                "foo",
+                123,
+                "bar",
+                [],
+                auth_provider=AuthProvider(),
+                ssl_options=SSLOptions(),
+                http_client=MagicMock(),
+            )
+
+        _, kwargs = mock_protocol_class.call_args
+        self.assertIsNone(kwargs.get("string_length_limit"))
+        self.assertIsNone(kwargs.get("container_length_limit"))
+
+    def test_binary_protocol_reads_result_larger_than_thrift_default_limit(self):
+        """Guard against relying on thrift's new (>=0.25.0) default
+        string_length_limit of ~15.6 MiB, which is smaller than the
+        connector's own DEFAULT_RESULT_BUFFER_SIZE_BYTES (100 MiB). A field
+        larger than thrift's default limit, but within the connector's own
+        result-size bound, must still read successfully.
+        """
+        from thrift.transport import TTransport
+        from thrift.protocol import TBinaryProtocol
+
+        from databricks.sql.backend.thrift_backend import (
+            THRIFT_BINARY_PROTOCOL_STRING_LENGTH_LIMIT,
+            THRIFT_BINARY_PROTOCOL_CONTAINER_LENGTH_LIMIT,
+        )
+
+        oversized_payload = b"x" * (
+            20 * 1024 * 1024
+        )  # 20 MiB > thrift's ~15.6 MiB default
+
+        write_buffer = TTransport.TMemoryBuffer()
+        TBinaryProtocol.TBinaryProtocol(write_buffer).writeBinary(oversized_payload)
+
+        read_buffer = TTransport.TMemoryBuffer(write_buffer.getvalue())
+        protocol = TBinaryProtocol.TBinaryProtocol(
+            read_buffer,
+            string_length_limit=THRIFT_BINARY_PROTOCOL_STRING_LENGTH_LIMIT,
+            container_length_limit=THRIFT_BINARY_PROTOCOL_CONTAINER_LENGTH_LIMIT,
+        )
+
+        self.assertEqual(protocol.readBinary(), oversized_payload)
+
+    @staticmethod
+    def _http_client_with_reply(reply_bytes):
+        """A real THttpClient whose connection pool streams ``reply_bytes``."""
+        from databricks.sql.auth.thrift_http_client import THttpClient
+
+        http_client = THttpClient(
+            auth_provider=Mock(),
+            uri_or_host="https://example.com/cliservice",
+            ssl_options=SSLOptions(),
+        )
+        http_client.setCustomHeaders({"User-Agent": "test"})
+        http_client.open()
+        mock_resp = Mock(status=200, reason="OK", headers={})
+        mock_resp.read.side_effect = BytesIO(reply_bytes).read
+        http_client._THttpClient__pool = Mock()
+        http_client._THttpClient__pool.request.return_value = mock_resp
+        return http_client, mock_resp
+
+    @staticmethod
+    def _fetch_results_reply(batches):
+        """Wire bytes of a FetchResults REPLY carrying inline Arrow ``batches``."""
+        from thrift.protocol import TBinaryProtocol
+        from thrift.transport import TTransport
+        from databricks.sql.thrift_api.TCLIService import TCLIService
+
+        resp = ttypes.TFetchResultsResp(
+            status=ttypes.TStatus(statusCode=ttypes.TStatusCode.SUCCESS_STATUS),
+            hasMoreRows=False,
+            results=ttypes.TRowSet(
+                startRowOffset=0,
+                rows=[],
+                arrowBatches=[
+                    ttypes.TSparkArrowBatch(batch=batch, rowCount=1)
+                    for batch in batches
+                ],
+            ),
+        )
+        reply = TTransport.TMemoryBuffer()
+        reply_proto = TBinaryProtocol.TBinaryProtocol(reply)
+        reply_proto.writeMessageBegin("FetchResults", 2, 0)  # REPLY
+        TCLIService.FetchResults_result(success=resp).write(reply_proto)
+        reply_proto.writeMessageEnd()
+        return reply.getvalue()
+
+    @staticmethod
+    def _fetch_results_req():
+        op_handle = ttypes.TOperationHandle(
+            operationId=ttypes.THandleIdentifier(guid=b"g" * 16, secret=b"s" * 16),
+            operationType=ttypes.TOperationType.EXECUTE_STATEMENT,
+            hasResultSet=True,
+        )
+        return ttypes.TFetchResultsReq(
+            operationHandle=op_handle, orientation=0, maxRows=1
+        )
+
+    @staticmethod
+    def _protocol_client(http_client, protocol_class):
+        from databricks.sql.thrift_api.TCLIService import TCLIService
+        from databricks.sql.backend.thrift_backend import (
+            THRIFT_BINARY_PROTOCOL_STRING_LENGTH_LIMIT,
+            THRIFT_BINARY_PROTOCOL_CONTAINER_LENGTH_LIMIT,
+        )
+
+        protocol = protocol_class(
+            http_client,
+            string_length_limit=THRIFT_BINARY_PROTOCOL_STRING_LENGTH_LIMIT,
+            container_length_limit=THRIFT_BINARY_PROTOCOL_CONTAINER_LENGTH_LIMIT,
+        )
+        return protocol, TCLIService.Client(protocol)
+
+    @staticmethod
+    def _protocol_classes():
+        """The C-accelerated protocol the backend uses, and the pure-Python
+        protocol it falls back to when thrift's C extension isn't built."""
+        from thrift.protocol import TBinaryProtocol
+
+        return (
+            TBinaryProtocol.TBinaryProtocolAccelerated,
+            TBinaryProtocol.TBinaryProtocol,
+        )
+
+    def test_http_client_reads_reply_in_chunks(self):
+        """The reply is pulled from urllib3 in a few chunk-sized reads: not one
+        read per field, and never the whole body at once. Includes a field
+        larger than a chunk and than thrift's ~15.6 MiB default limit."""
+        from thrift.transport import TTransport
+
+        small = [bytes([i % 256]) * 1000 for i in range(3000)]
+        big = b"x" * (20 * 1024 * 1024)
+        reply = self._fetch_results_reply(small + [big])
+        for protocol_class in self._protocol_classes():
+            with self.subTest(protocol=protocol_class.__name__):
+                http_client, mock_resp = self._http_client_with_reply(reply)
+                self.assertIsInstance(http_client, TTransport.CReadableTransport)
+                _, client = self._protocol_client(http_client, protocol_class)
+
+                result = client.FetchResults(self._fetch_results_req())
+
+                self.assertEqual(
+                    [b.batch for b in result.results.arrowBatches], small + [big]
+                )
+                read_sizes = [c.args[0] for c in mock_resp.read.call_args_list]
+                self.assertLess(len(read_sizes), 10)
+                self.assertLessEqual(max(read_sizes), len(big))
+
+    @unittest.skipUnless(
+        _HAS_THRIFT_FASTBINARY, "thrift C extension (fastbinary) not built"
+    )
+    def test_http_client_reply_is_decoded_by_thrift_c_extension(self):
+        """TBinaryProtocolAccelerated silently falls back to pure Python without
+        fastbinary, so assert the C decoder actually ran on the streamed body."""
+        from thrift.protocol import TBinaryProtocol
+
+        batch = b"x" * (20 * 1024 * 1024)
+        http_client, _ = self._http_client_with_reply(
+            self._fetch_results_reply([batch])
+        )
+        protocol, client = self._protocol_client(
+            http_client, TBinaryProtocol.TBinaryProtocolAccelerated
+        )
+        protocol._fast_decode = Mock(wraps=protocol._fast_decode)
+
+        result = client.FetchResults(self._fetch_results_req())
+
+        self.assertEqual(result.results.arrowBatches[0].batch, batch)
+        protocol._fast_decode.assert_called()
+
+    def test_http_client_decodes_reply_from_short_urllib3_reads(self):
+        """urllib3 may return fewer bytes than asked for; a field spanning many
+        short reads must still be assembled correctly."""
+        small = [bytes([i % 256]) * 1000 for i in range(300)]
+        big = b"y" * (4 * 1024 * 1024)
+        reply = self._fetch_results_reply(small + [big])
+        for protocol_class in self._protocol_classes():
+            with self.subTest(protocol=protocol_class.__name__):
+                http_client, mock_resp = self._http_client_with_reply(b"")
+                stream = BytesIO(reply)
+                mock_resp.read.side_effect = lambda amt: stream.read(min(amt, 65536))
+                _, client = self._protocol_client(http_client, protocol_class)
+
+                result = client.FetchResults(self._fetch_results_req())
+
+                self.assertEqual(
+                    [b.batch for b in result.results.arrowBatches], small + [big]
+                )
+
+    def test_http_client_truncated_reply_raises_eof(self):
+        reply = self._fetch_results_reply([b"x" * 100])
+        for protocol_class in self._protocol_classes():
+            with self.subTest(protocol=protocol_class.__name__):
+                http_client, _ = self._http_client_with_reply(reply[:40])
+                _, client = self._protocol_client(http_client, protocol_class)
+                with self.assertRaises(EOFError):
+                    client.FetchResults(self._fetch_results_req())
+
+    @patch("time.sleep")
+    def test_truncated_503_reply_is_retried(self, mock_sleep):
+        """A 503 whose body is cut short must still reach the status-based retry.
+        urllib3 1.26 raises on an unbounded read() of a truncated body, but not on
+        read(amt), so the body must only be read in bounded chunks."""
+        import urllib3
+
+        thrift_backend = ThriftDatabricksClient(
+            "foobar",
+            443,
+            "path",
+            [("User-Agent", "test")],
+            auth_provider=AuthProvider(),
+            ssl_options=SSLOptions(),
+            http_client=MagicMock(),
+            _enable_v3_retries=False,
+        )
+        truncated_body = BytesIO(b"<html>Service Unavail")
+
+        def urllib3_1_26_read(amt=None):
+            if amt is None:
+                raise urllib3.exceptions.ProtocolError("IncompleteRead")
+            return truncated_body.read(amt)
+
+        unavailable = Mock(status=503, reason="", headers={"Retry-After": "1"})
+        unavailable.read.side_effect = urllib3_1_26_read
+        ok = Mock(status=200, reason="OK", headers={})
+        ok.read.side_effect = BytesIO(self._fetch_results_reply([b"x" * 100])).read
+        pool = thrift_backend._transport._THttpClient__pool = Mock()
+        pool.request.side_effect = [unavailable, ok]
+
+        result = thrift_backend.make_request(
+            thrift_backend._client.FetchResults, self._fetch_results_req()
+        )
+
+        self.assertEqual(result.results.arrowBatches[0].batch, b"x" * 100)
+        self.assertEqual(pool.request.call_count, 2)
+
+    def test_reply_buffer_is_released_after_successful_make_request(self):
+        """make_request closes the transport on success too, so the last chunk
+        of the reply is not kept on the connection after it has been decoded."""
+        batch = b"x" * (1024 * 1024)
+        thrift_backend = ThriftDatabricksClient(
+            "foobar",
+            443,
+            "path",
+            [("User-Agent", "test")],
+            auth_provider=AuthProvider(),
+            ssl_options=SSLOptions(),
+            http_client=MagicMock(),
+        )
+        mock_resp = Mock(status=200, reason="OK", headers={})
+        mock_resp.read.side_effect = BytesIO(self._fetch_results_reply([batch])).read
+        thrift_backend._transport._THttpClient__pool = Mock()
+        thrift_backend._transport._THttpClient__pool.request.return_value = mock_resp
+
+        result = thrift_backend.make_request(
+            thrift_backend._client.FetchResults, self._fetch_results_req()
+        )
+
+        self.assertEqual(result.results.arrowBatches[0].batch, batch)
+        self.assertEqual(thrift_backend._transport.cstringio_buf.getvalue(), b"")
+
+    def test_deeply_nested_native_parameter_is_sent(self):
+        """Requests are encoded in pure Python as before: thrift's C encoder rejects
+        a native array nested 62+ levels once wrapped in ExecuteStatement_args.
+        Sends the full RPC through make_request and checks the bytes on the wire.
+        The protocol type checks also hold where fastbinary isn't built."""
+        from thrift.protocol import TBinaryProtocol
+        from thrift.transport import TTransport
+        from databricks.sql.parameters import native
+        from databricks.sql.thrift_api.TCLIService import TCLIService
+
+        value = 1
+        for _ in range(63):
+            value = [value]
+        req = ttypes.TExecuteStatementReq(
+            sessionHandle=ttypes.TSessionHandle(
+                sessionId=ttypes.THandleIdentifier(guid=b"g" * 16, secret=b"s" * 16)
+            ),
+            statement="SELECT ?",
+            parameters=[native.ArrayParameter(value=value).as_tspark_param(False)],
+        )
+
+        def rpc(name, message_type, args):
+            buf = TTransport.TMemoryBuffer()
+            proto = TBinaryProtocol.TBinaryProtocol(buf)
+            proto.writeMessageBegin(name, message_type, 0)
+            args.write(proto)
+            proto.writeMessageEnd()
+            return buf.getvalue()
+
+        reply = rpc(
+            "ExecuteStatement",
+            2,  # REPLY
+            TCLIService.ExecuteStatement_result(
+                success=ttypes.TExecuteStatementResp(
+                    status=ttypes.TStatus(statusCode=ttypes.TStatusCode.SUCCESS_STATUS)
+                )
+            ),
+        )
+        thrift_backend = ThriftDatabricksClient(
+            "foobar",
+            443,
+            "path",
+            [("User-Agent", "test")],
+            auth_provider=AuthProvider(),
+            ssl_options=SSLOptions(),
+            http_client=MagicMock(),
+        )
+        self.assertIsInstance(
+            thrift_backend._client._iprot, TBinaryProtocol.TBinaryProtocolAccelerated
+        )
+        self.assertNotIsInstance(
+            thrift_backend._client._oprot, TBinaryProtocol.TBinaryProtocolAccelerated
+        )
+        ok = Mock(status=200, reason="OK", headers={})
+        ok.read.side_effect = BytesIO(reply).read
+        pool = thrift_backend._transport._THttpClient__pool = Mock()
+        pool.request.return_value = ok
+
+        thrift_backend.make_request(thrift_backend._client.ExecuteStatement, req)
+
+        self.assertEqual(
+            pool.request.call_args.kwargs["body"],
+            rpc("ExecuteStatement", 1, TCLIService.ExecuteStatement_args(req=req)),
+        )
+
+    @patch("databricks.sql.backend.thrift_backend.unsafe_logger")
+    @patch("databricks.sql.auth.thrift_http_client.THttpClient")
+    def test_unsafe_logger_formats_payloads_lazily(
+        self, t_http_client_class, mock_unsafe_logger
+    ):
+        """unsafe_logger is DEBUG-level with only a NullHandler by default, so
+        payloads must be passed as %s args rather than pre-formatted strings."""
+        thrift_backend = ThriftDatabricksClient(
+            "foobar",
+            443,
+            "path",
+            [],
+            auth_provider=AuthProvider(),
+            ssl_options=SSLOptions(),
+            http_client=MagicMock(),
+        )
+        request = Mock()
+        response = Mock()
+        response.status.statusCode = ttypes.TStatusCode.SUCCESS_STATUS
+        method = Mock(return_value=response)
+        method.__name__ = "method name"
+
+        thrift_backend.make_request(method, request)
+
+        mock_unsafe_logger.debug.assert_any_call("Sending request: %s", request)
+        mock_unsafe_logger.debug.assert_any_call("Received response: %s", response)
 
     def test_proxy_headers_are_set(self):
 
@@ -2534,10 +3074,35 @@ class ThriftBackendTestSuite(unittest.TestCase):
     def test_col_to_description(self):
         test_cases = [
             ("variant_col", {b"Spark:DataType:SqlName": b"VARIANT"}, "variant"),
+            (
+                "geometry_col",
+                {b"Spark:DataType:SqlName": b"GEOMETRY(0)"},
+                "geometry",
+            ),
+            (
+                "geography_col",
+                {b"Spark:DataType:SqlName": b"GEOGRAPHY(4326)"},
+                "geography",
+            ),
+            (
+                "geometry_any_col",
+                {b"Spark:DataType:SqlName": b"geometry(ANY)"},
+                "geometry",
+            ),
+            (
+                "unqualified_geography_col",
+                {b"Spark:DataType:SqlName": b"GEOGRAPHY"},
+                "geography",
+            ),
             ("normal_col", {}, "string"),
             (
                 "weird_field",
                 {b"Spark:DataType:SqlName": b"Some unexpected value"},
+                "string",
+            ),
+            (
+                "malformed_geometry_col",
+                {b"Spark:DataType:SqlName": b"GEOMETRY("},
                 "string",
             ),
             ("missing_field", None, "string"),  # None field case
@@ -2575,17 +3140,43 @@ class ThriftBackendTestSuite(unittest.TestCase):
                 [
                     ("regular_col", ttypes.TTypeId.STRING_TYPE),
                     ("variant_col", ttypes.TTypeId.STRING_TYPE),
+                    ("geometry_col", ttypes.TTypeId.STRING_TYPE),
+                    ("geography_col", ttypes.TTypeId.STRING_TYPE),
                 ],
                 [
                     ("regular_col", {}),
                     ("variant_col", {b"Spark:DataType:SqlName": b"VARIANT"}),
+                    (
+                        "geometry_col",
+                        {b"Spark:DataType:SqlName": b"GEOMETRY(0)"},
+                    ),
+                    (
+                        "geography_col",
+                        {b"Spark:DataType:SqlName": b"GEOGRAPHY(4326)"},
+                    ),
                 ],
-                [("regular_col", "string"), ("variant_col", "variant")],
+                [
+                    ("regular_col", "string"),
+                    ("variant_col", "variant"),
+                    ("geometry_col", "geometry"),
+                    ("geography_col", "geography"),
+                ],
             ),
             (
                 [("regular_col", ttypes.TTypeId.STRING_TYPE)],
                 None,  # No arrow schema
                 [("regular_col", "string")],
+            ),
+            (
+                [
+                    ("g", ttypes.TTypeId.STRING_TYPE),
+                    ("g", ttypes.TTypeId.STRING_TYPE),
+                ],
+                [
+                    ("g", {}),
+                    ("g", {b"Spark:DataType:SqlName": b"GEOMETRY(0)"}),
+                ],
+                [("g", "string"), ("g", "geometry")],
             ),
         ]
 
