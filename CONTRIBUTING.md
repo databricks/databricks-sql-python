@@ -123,7 +123,7 @@ staging_ingestion_user="***@example.com"
 To see logging output from pytest while running tests, set `log_cli = "true"` under `tool.pytest.ini_options` in `pyproject.toml`. You can also set `log_cli_level` to any of the default Python log levels: `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`
 
 There are several e2e test suites available:
-- `PySQLCoreTestSuite`
+- `TestPySQLCoreSuite`
 - `PySQLLargeQueriesSuite`
 - `PySQLStagingIngestionTestSuite`
 - `PySQLRetryTestSuite.HTTP503Suite` **[not documented]**
@@ -133,12 +133,12 @@ There are several e2e test suites available:
 To execute the core test suite:
 
 ```bash
-poetry run python -m pytest tests/e2e/driver_tests.py::PySQLCoreTestSuite
+poetry run python -m pytest tests/e2e/test_driver.py::TestPySQLCoreSuite
 ```
 
-The `PySQLCoreTestSuite` namespace contains tests for all of the connector's basic features and behaviours. This is the default namespace where tests should be written unless they require specially configured clusters or take an especially long-time to execute by design.
+The `TestPySQLCoreSuite` namespace contains tests for all of the connector's basic features and behaviours. This is the default namespace where tests should be written unless they require specially configured clusters or take an especially long-time to execute by design.
 
-The `PySQLLargeQueriesSuite` namespace contains long-running query tests and is kept separate. In general, if the `PySQLCoreTestSuite` passes then these tests will as well.
+The `PySQLLargeQueriesSuite` namespace contains long-running query tests and is kept separate. In general, if the `TestPySQLCoreSuite` passes then these tests will as well.
 
 The `PySQLStagingIngestionTestSuite` namespace requires a cluster running DBR version > 12.x which supports staging ingestion commands.
 
