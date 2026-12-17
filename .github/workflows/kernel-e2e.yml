@@ -3,12 +3,26 @@ name: Kernel E2E Tests
 # Runs tests/e2e/test_kernel_backend.py against a real Databricks
 # warehouse with a freshly-built databricks-sql-kernel wheel.
 #
-# The kernel is a private repo with no published artifact. We pin a
-# kernel SHA in the `KERNEL_REV` file at the repo root, check the
-# kernel out via a GitHub App token, and run `maturin develop` to
-# install the wheel into the same venv as the connector. Bumping
-# `KERNEL_REV` is the only way to pick up a new kernel version —
-# this keeps the connector ↔ kernel pair bisectable.
+# Which kernel this workflow tests vs. which kernel users install:
+#   - Users: the `[kernel]` extra installs the published
+#     databricks-sql-kernel wheel from PyPI, within the range declared
+#     in pyproject.toml and locked in poetry.lock. The PR-time
+#     "Unit Tests + Kernel" job (code-quality-checks.yml) tests a
+#     published wheel too.
+#   - This workflow: builds the kernel from source at the commit SHA
+#     pinned in the `KERNEL_REV` file at the repo root. The kernel
+#     source repo is private, so we check it out via a GitHub App
+#     token and run `maturin develop`, which installs the build into
+#     the connector venv over the published wheel. Pinning a SHA lets
+#     CI test unreleased kernel commits and keeps the connector ↔
+#     kernel pair bisectable.
+#   - Bumping `KERNEL_REV` changes only what this workflow tests; it
+#     ships nothing to users. A user-facing kernel fix or feature also
+#     needs a kernel release on PyPI plus a matching floor bump in
+#     pyproject.toml and an updated poetry.lock. (#1022 bumped only
+#     `KERNEL_REV` for a kernel TLS fix, so users did not get the fix
+#     until a later wheel upgrade; see L-0032 in
+#     .claude/knowledge/lessons.md.)
 #
 # Gate semantics mirror trigger-integration-tests.yml:
 #   - Plain PR events post a synthetic-success check so the required
