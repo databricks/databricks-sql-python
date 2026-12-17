@@ -9,7 +9,8 @@ The PyO3 boundary can produce two flavours of exception:
   249 exception class via ``_CODE_TO_EXCEPTION`` with the
   attributes forwarded onto the re-raised exception so callers can
   branch on ``err.code`` / ``err.sql_state`` without reaching
-  through ``__cause__``.
+  through ``__cause__``. A local file error, such as a Volume
+  ``PUT`` of a missing file, becomes an ``OSError`` instead.
 - Anything else — ``TypeError`` / ``OverflowError`` /
   ``ValueError`` from PyO3 argument conversion, or arbitrary
   extension-internal Python errors. These would otherwise propagate
@@ -39,6 +40,7 @@ flow is visible at the call site, the helper is a pure function
 from __future__ import annotations
 
 import logging
+import os
 
 from databricks.sql.exc import (
     DatabaseError,
@@ -115,17 +117,31 @@ _CODE_TO_EXCEPTION = {
 }
 
 
-def reraise_kernel_error(exc: "_kernel.KernelError") -> "Error":
+def reraise_kernel_error(exc: "_kernel.KernelError") -> Exception:
     """Convert a ``databricks_sql_kernel.KernelError`` to a PEP 249
     exception with the kernel's structured attributes forwarded onto
-    the new instance.
+    the new instance, or to an ``OSError`` for a local file error.
 
     The returned exception is raised by callers with ``raise ... from
     exc``; the ``from`` clause is what sets ``__cause__``, so we don't
     touch it here.
     """
+    local_os_error = getattr(exc, "local_os_error", None)
+    if local_os_error is not None:
+        local_path = getattr(exc, "local_path", None)
+        if os.name == "nt":
+            # The kernel reports a Windows error code, from which OSError
+            # derives errno.
+            message = getattr(exc, "message", str(exc))
+            return OSError(None, message, local_path, local_os_error)
+        return OSError(local_os_error, os.strerror(local_os_error), local_path)
+
     code = getattr(exc, "code", "Unknown")
     cls = _CODE_TO_EXCEPTION.get(code, DatabaseError)
+    # A failed Volume storage request is an operational failure, whatever
+    # its HTTP status.
+    if getattr(exc, "error_code", None) == "VOLUME_STORAGE_HTTP_ERROR":
+        cls = OperationalError
 
     # For ServerOperationError, reproduce the Thrift backend's
     # ``context`` dict so callers that read
@@ -162,7 +178,7 @@ def reraise_kernel_error(exc: "_kernel.KernelError") -> "Error":
     return new
 
 
-def wrap_kernel_exception(what: str, exc: BaseException) -> "Error":
+def wrap_kernel_exception(what: str, exc: BaseException) -> Exception:
     """Map any exception from a PyO3 call site to a PEP 249 exception.
 
     - ``KernelError`` → mapped class with structured attrs forwarded.
