@@ -289,9 +289,9 @@ class Session:
             # Forward the connector's retry-tuning kwargs so the kernel's
             # own retry policy honours them (the kernel owns the retry
             # loop on this path). Only the keys with a kernel counterpart
-            # are passed; `_retry_delay_default` is intentionally omitted
-            # (the kernel's no-Retry-After backoff is exponential from
-            # its min-wait, so a flat default delay has no equivalent).
+            # are passed; `_retry_delay_default` has no equivalent (the
+            # kernel's no-Retry-After backoff is exponential from its
+            # min-wait) and is warned about below.
             # Kernel-only; Thrift / SEA are unaffected.
             kernel_retry_options = {
                 "retry_delay_min": kwargs.get("_retry_delay_min"),
@@ -302,7 +302,30 @@ class Session:
                 "retry_stop_after_attempts_duration": kwargs.get(
                     "_retry_stop_after_attempts_duration"
                 ),
+                # Extra codes ExecuteStatement may retry, the
+                # Retry-After gate and the redirect limit all map to
+                # kernel Session kwargs (retry_dangerous_codes,
+                # retry_require_retry_after, retry_max_redirects) in
+                # ``_kernel_retry_kwargs``.
+                "retry_dangerous_codes": kwargs.get("_retry_dangerous_codes"),
+                "respect_server_retry_after_header": kwargs.get(
+                    "_respect_server_retry_after_header"
+                ),
+                "retry_max_redirects": kwargs.get("_retry_max_redirects"),
             }
+            # Thrift-only knobs have no kernel meaning. Warn (once, at
+            # client build) rather than dropping them silently.
+            if kwargs.get("_retry_delay_default") is not None:
+                logger.warning(
+                    "_retry_delay_default is not supported on the kernel path "
+                    "and has no effect there; the kernel derives its wait "
+                    "from the backoff bounds or the server's Retry-After."
+                )
+            if kwargs.get("_enable_v3_retries") is False:
+                logger.warning(
+                    "_enable_v3_retries=False is not supported on the kernel "
+                    "path and has no effect there."
+                )
             # Forward the binding/runtime identity and telemetry knobs
             # added by kernel telemetry phase 7. Python-side telemetry
             # still owns feature-flag evaluation and event export for the
