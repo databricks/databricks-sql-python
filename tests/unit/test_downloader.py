@@ -1,9 +1,13 @@
+import time
 import unittest
-from unittest.mock import patch, MagicMock, Mock
+from unittest.mock import patch, MagicMock, Mock, create_autospec
 import requests
 
 import databricks.sql.cloudfetch.downloader as downloader
+from databricks.sql.common.http import HttpMethod
+from databricks.sql.common.unified_http_client import UnifiedHttpClient
 from databricks.sql.exc import Error
+from databricks.sql.thrift_api.TCLIService.ttypes import TSparkArrowResultLink
 from databricks.sql.types import SSLOptions
 
 
@@ -218,3 +222,74 @@ class DownloaderTests(unittest.TestCase):
         )
         with self.assertRaises(TimeoutError):
             d.run()
+
+    def _download_with_real_types(self, settings, http_headers):
+        """Run one download built from the real settings and link types.
+
+        Unlike the Mock settings and links above, these reject attribute names
+        the real types do not define (e.g. the SEA spelling ``http_headers``).
+        The HTTP client is autospecced from UnifiedHttpClient, so the call is
+        checked against the real ``request_context`` signature.
+        """
+        data = b"arrow-file-bytes"
+        link = TSparkArrowResultLink(
+            fileLink="https://storage.example.com/results/chunk-0?sig=abc",
+            expiryTime=int(time.time()) + 3600,
+            startRowOffset=7,
+            rowCount=3,
+            bytesNum=len(data),
+            httpHeaders=http_headers,
+        )
+        http_client = create_autospec(UnifiedHttpClient, instance=True)
+        self._setup_mock_http_response(http_client, status=200, data=data)
+
+        handler = downloader.ResultSetDownloadHandler(
+            settings,
+            link,
+            ssl_options=SSLOptions(),
+            chunk_id=0,
+            session_id_hex=None,
+            statement_id="statement-id",
+            http_client=http_client,
+        )
+        # As in the tests above: the speed metric divides by the download
+        # duration, which an in-memory response can make zero.
+        with patch.object(downloader.ResultSetDownloadHandler, "_log_download_metrics"):
+            downloaded = handler.run()
+
+        self.assertEqual(downloaded, downloader.DownloadedFile(data, 7, 3))
+        return http_client
+
+    def test_run_sends_link_url_headers_and_configured_timeout(self):
+        # httpHeaders carries the extra headers some storage requires (#460);
+        # dropping or renaming them breaks every download for those customers.
+        settings = downloader.DownloadableResultSettings(
+            is_lz4_compressed=False, download_timeout=37
+        )
+
+        http_client = self._download_with_real_types(
+            settings, http_headers={"x-test-header": "v"}
+        )
+
+        http_client.request_context.assert_called_once_with(
+            method=HttpMethod.GET,
+            url="https://storage.example.com/results/chunk-0?sig=abc",
+            timeout=37,
+            headers={"x-test-header": "v"},
+        )
+
+    def test_run_passes_none_headers_when_link_has_none(self):
+        # httpHeaders is an optional Thrift field; when the server leaves it
+        # unset the request gets headers=None.
+        settings = downloader.DownloadableResultSettings(
+            is_lz4_compressed=False, download_timeout=37
+        )
+
+        http_client = self._download_with_real_types(settings, http_headers=None)
+
+        http_client.request_context.assert_called_once_with(
+            method=HttpMethod.GET,
+            url="https://storage.example.com/results/chunk-0?sig=abc",
+            timeout=37,
+            headers=None,
+        )
