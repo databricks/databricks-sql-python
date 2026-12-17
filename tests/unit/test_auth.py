@@ -24,6 +24,7 @@ from databricks.sql.auth.endpoint import (
     AzureOAuthEndpointCollection,
 )
 from databricks.sql.auth.authenticators import CredentialsProvider, HeaderFactory
+from databricks.sql.auth.token_federation import TokenFederationProvider
 from databricks.sql.experimental.oauth_persistence import OAuthPersistenceCache
 import json
 
@@ -146,7 +147,8 @@ class Auth(unittest.TestCase):
         kwargs = {"access_token": "dpi123"}
         mock_http_client = MagicMock()
         auth_provider = get_python_sql_connector_auth_provider(hostname, mock_http_client, **kwargs)
-        self.assertTrue(type(auth_provider).__name__, "AccessTokenAuthProvider")
+        self.assertIs(type(auth_provider), TokenFederationProvider)
+        self.assertIs(type(auth_provider.external_provider), AccessTokenAuthProvider)
 
         headers = {}
         auth_provider.add_headers(headers)
@@ -182,7 +184,14 @@ class Auth(unittest.TestCase):
         }
         mock_http_client = MagicMock()
         auth_provider = get_python_sql_connector_auth_provider(hostname, mock_http_client, **kwargs)
-        self.assertTrue(type(auth_provider).__name__, "CredentialProvider")
+        self.assertIs(type(auth_provider), TokenFederationProvider)
+        # Cert auth happens in the TLS layer, so the base provider is the
+        # header-less AuthProvider itself, not a subclass that writes headers.
+        self.assertIs(type(auth_provider.external_provider), AuthProvider)
+
+        headers = {}
+        auth_provider.add_headers(headers)
+        self.assertEqual(headers, {})
 
     def test_get_python_sql_connector_basic_auth(self):
         kwargs = {
@@ -206,6 +215,139 @@ class Auth(unittest.TestCase):
         self.assertEqual(type(auth_provider.external_provider).__name__, "DatabricksOAuthProvider")
 
         self.assertEqual(auth_provider.external_provider._client_id, PYSQL_OAUTH_CLIENT_ID)
+
+
+class _MarkerCredentialsProvider(CredentialsProvider):
+    """A custom ``credentials_provider`` whose bearer token is distinguishable
+    from every other credential in the precedence cases."""
+
+    def auth_type(self) -> str:
+        return "custom"
+
+    def __call__(self, *args, **kwargs) -> HeaderFactory:
+        return lambda: {"Authorization": "Bearer custom-provider-token"}
+
+
+_AZURE_SP_M2M = {
+    "auth_type": AuthType.AZURE_SP_M2M.value,
+    "azure_client_id": "azure-sp",
+    "azure_client_secret": "azure-secret",
+    # Supplied so the Azure SP provider never discovers the tenant over HTTP.
+    "azure_tenant_id": "tenant-123",
+}
+_CERT_AUTH = {"_use_cert_as_auth": True, "_tls_client_cert_file": "fake.cert"}
+_PAT = {"access_token": "dapi-ambient"}
+
+
+class TestAuthProviderPrecedence:
+    """Pins which credential wins when several auth settings are passed together.
+
+    The if/elif order in ``auth.get_auth_provider`` is the only code deciding this,
+    both on Thrift and for ``use_kernel=True`` with a ``credentials_provider``
+    (Session builds this same chain with every connect() kwarg, and the kernel
+    auth bridge sends its headers). CONNECTION_PARAMETERS.md documents that
+    ``credentials_provider`` takes precedence over ``access_token`` and
+    ``auth_type`` on both backends.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _offline_providers(self):
+        # Keep every case, and any reordering of the branches, offline: no U2M
+        # browser flow and no Entra token request.
+        azure_token_source = MagicMock()
+        azure_token_source.get_token.return_value = Token("azure-sp-token", "Bearer", None)
+        with patch.object(DatabricksOAuthProvider, "_initial_get_token"), patch.object(
+            AzureServicePrincipalCredentialProvider,
+            "get_token_source",
+            return_value=azure_token_source,
+        ):
+            yield
+
+    @pytest.mark.parametrize(
+        "kwargs, expected_base_provider, expected_authorization",
+        [
+            pytest.param(
+                dict(_PAT, credentials_provider=_MarkerCredentialsProvider()),
+                ExternalAuthProvider,
+                "Bearer custom-provider-token",
+                id="credentials-provider-over-access-token",
+            ),
+            pytest.param(
+                {
+                    "auth_type": AuthType.DATABRICKS_OAUTH.value,
+                    "credentials_provider": _MarkerCredentialsProvider(),
+                },
+                ExternalAuthProvider,
+                "Bearer custom-provider-token",
+                id="credentials-provider-over-databricks-oauth",
+            ),
+            pytest.param(
+                {
+                    "auth_type": AuthType.AZURE_OAUTH.value,
+                    "credentials_provider": _MarkerCredentialsProvider(),
+                },
+                ExternalAuthProvider,
+                "Bearer custom-provider-token",
+                id="credentials-provider-over-azure-oauth",
+            ),
+            pytest.param(
+                dict(_AZURE_SP_M2M, credentials_provider=_MarkerCredentialsProvider()),
+                ExternalAuthProvider,
+                "Bearer custom-provider-token",
+                id="credentials-provider-over-azure-sp-m2m",
+            ),
+            pytest.param(
+                dict(_CERT_AUTH, credentials_provider=_MarkerCredentialsProvider()),
+                ExternalAuthProvider,
+                "Bearer custom-provider-token",
+                id="credentials-provider-over-cert-auth",
+            ),
+            pytest.param(
+                dict(_AZURE_SP_M2M, **_PAT),
+                ExternalAuthProvider,
+                "Bearer azure-sp-token",
+                id="azure-sp-m2m-over-access-token",
+            ),
+            # The kernel bridge resolves an explicit U2M auth_type + access_token
+            # the other way (PAT first; see test_kernel_auth_bridge.py). That
+            # divergence is undocumented, so these pin current Thrift behavior
+            # until a parity decision is made deliberately.
+            pytest.param(
+                dict(_PAT, auth_type=AuthType.DATABRICKS_OAUTH.value),
+                DatabricksOAuthProvider,
+                None,
+                id="databricks-oauth-over-access-token",
+            ),
+            pytest.param(
+                dict(_PAT, auth_type=AuthType.AZURE_OAUTH.value),
+                DatabricksOAuthProvider,
+                None,
+                id="azure-oauth-over-access-token",
+            ),
+            pytest.param(
+                dict(_PAT, **_CERT_AUTH),
+                AccessTokenAuthProvider,
+                "Bearer dapi-ambient",
+                id="access-token-over-cert-auth",
+            ),
+        ],
+    )
+    def test_competing_auth_settings(
+        self, kwargs, expected_base_provider, expected_authorization
+    ):
+        auth_provider = get_python_sql_connector_auth_provider(
+            "foo.cloud.databricks.com", MagicMock(), **kwargs
+        )
+
+        assert type(auth_provider) is TokenFederationProvider
+        assert type(auth_provider.external_provider) is expected_base_provider
+
+        # The selected credential is the one that authenticates requests. (U2M
+        # cases stop at the type: add_headers would refresh the patched-out token.)
+        if expected_authorization is not None:
+            headers = {}
+            auth_provider.add_headers(headers)
+            assert headers["Authorization"] == expected_authorization
 
 
 class TestClientCredentialsTokenSource:
