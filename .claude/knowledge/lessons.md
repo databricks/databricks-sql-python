@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-11-18 -->
+<!-- distilled-through: 2026-12-18 -->
 
 ## Backend contracts and configuration
 - L-0001 (1×, log:2026-08-13): When changing cursor.description type_code strings, update every downstream conversion branch that matches them.
@@ -15,7 +15,7 @@
 - L-0010 (1×, #932): Enable typed Optional[bool] options only on explicit True; truthy strings such as False or 0 must not accidentally enable a feature.
 - L-0011 (6×, #932 #925 #940): Gate optional Session kwargs through _kernel_session_accepts_kwarg and fail closed on introspection failure. Default-off options must preserve older wheels; explicit requirements need a released dependency floor and accurate support docs.
 - L-0012 (2×, #930): Verify flags against materialized values and cursor.description on each backend. Shared client-side conversion toggles differ from options handled only by a backend.
-- L-0013 (2×, #925 #933 #940): Test PyO3 kwarg filtering with fixed-signature fakes or real wheels; permissive MagicMock kwargs hide incompatible argument forwarding.
+- L-0013 (3×, #1085 #940 #933): Test PyO3 kwarg filtering with fixed-signature fakes or real wheels, including every kwarg shipped behind one capability check; permissive MagicMock/**kw fakes hide misspelled or incompatible kwargs.
 - L-0014 (1×, #925): Paths mirroring a routing decision must reuse its predicate exactly; truthiness and identity checks can disagree for non-bool inputs.
 - L-0015 (1×, #948): Preserve Thrift's implicit OAuth default on kernel routing only when no explicit credential shape already determines the auth flow.
 - L-0016 (1×, #948): After retries or fallback mutate kwargs, attribute failures and cleanup to the backend object that actually failed.
@@ -26,6 +26,9 @@
 - L-0021 (1×, #985): SQL LIKE escape handling depends on preceding backslash-run parity; a one-character negative lookbehind cannot establish JDBC equivalence.
 - L-0022 (2×, #1066 #1026): Validate integer options at the Python boundary: reject bool explicitly plus non-int and out-of-range values, test True alongside 0, negative, None, str and float, and clamp large values before native conversion.
 - L-0048 (1×, #1066): Inject connector-derived session_conf defaults only when the user has not set the key under any letter case; copy rather than mutate the mapping, and test both override casings plus non-mutation.
+- L-0082 (1×, #1085): Run Python-side option validation before broad try/except blocks that wrap kernel exceptions, and assert the exception type at the public entry point so it matches Thrift.
+- L-0083 (1×, #1085): Python cannot list system proxy bypass entries: forward NO_PROXY plus proxy_bypass(host) results for known hosts to native transports, and document that other hosts honor only NO_PROXY.
+- L-0084 (1×, #1088): Transaction docs, examples and tests must use ignore_transactions=False, run DDL before autocommit=False, and set 'delta.feature.catalogManaged'='supported'; otherwise commit is a no-op and rollback raises.
 
 ## Results and lifecycle
 - L-0023 (2×, #1019): Verify server metadata and forwarded configuration behavior with live tests and an opposite-setting positive control; fabricated metadata or forwarding-only unit tests cannot establish server behavior.
@@ -49,6 +52,7 @@
 - L-0039 (1×, #1020): Log large payloads with lazy percent-format arguments; eager f-strings/format calls consume CPU and memory even when the logger is disabled.
 - L-0040 (1×, #1055): urllib3 pool mocks must route both _get_conn and _put_conn by test thread. Mock close returning None and prove isolation with concurrent users of one shared pool.
 - L-0041 (1×, #1024): Reset process-global caches with autouse fixtures in tests that exercise them; each test must start cold.
+- L-0085 (1×, #1085): New credential-producing paths must strip stale credentials from forwarded URLs and filter third-party DEBUG logs that print tokens, scoped to the new path so existing backends are unchanged.
 
 ## Verification and bot workflow
 - L-0042 (1×, #905 #906): Bot MODEL_ENDPOINT must name the concrete model serving-endpoints/model/invocations URL; the anthropic/invocations form produces an invalid translated CLI path.
@@ -57,3 +61,6 @@
 - L-0045 (1×, #1004): Recheck capability claims after tool upgrades; replacing version numbers inside old support statements does not validate them.
 - L-0046 (1×, #1013): Confirm targeted regression tests fail when their guarded check is removed; inject inputs where earlier sanitization cannot neutralize the case.
 - L-0047 (1×, #1045): Secret-bearing CI steps must run Python isolated or from a neutral directory, preventing checkout modules from shadowing trusted imports.
+
+## Docs and examples
+- L-0086 (1×, #1088): Runnable examples and live tests create fixture tables with plain CREATE TABLE (not IF NOT EXISTS), record each once created, and drop only those in finally so reruns never reuse stale tables.
