@@ -73,8 +73,8 @@ to change without notice.
 | ----------------- | ----- | :----: | :----: | ------------- | ----------------------------------------------------------------------------------------------------------------------- |
 | `server_hostname` | `str` |   ✅   |   ✅   | — (required)  | Workspace hostname, e.g. `dbc-12345.cloud.databricks.com`.                                                              |
 | `http_path`       | `str` |   ✅   |   ✅   | — (required)  | Thrift accepts a SQL-warehouse path **or** an all-purpose-cluster path; Kernel requires a warehouse/endpoint path.      |
-| `_port`           | `int` |   ✅   |   —    | `443`         | TCP port (advanced). Not threaded to the kernel; it derives host/port from `server_hostname` + `http_path`.             |
-| `_connection_uri` | `str` |   ✅   |   —    | `None`        | Thrift-only internal override of `server_hostname`/`http_path`. No kernel equivalent.                                   |
+| `_port`           | `int` |   ✅   |   ✅   | `443`         | TCP port (advanced). A digit string such as `"8443"` is accepted as that int. On Kernel it is passed to the kernel, which validates and applies it: a port other than 443 makes the connection use `host:port`; `0`, unset and `443` change nothing; a non-default port embedded in `server_hostname` wins over a differing `_port` (with a warning). An IPv6 host needs brackets (`[::1]`). An invalid port raises `OperationalError` (wrapping the kernel's `ValueError`); a host that can't take the port raises `ProgrammingError`, and the error never repeats the host. Needs a databricks-sql-kernel release that includes databricks-sql-kernel#505. |
+| `_connection_uri` | `str` |   ✅   |   ✅   | `None`        | Overrides `server_hostname`, `_port` and `http_path` on both, and wins over `_port`. On Kernel, OAuth also uses the URI's host:port (Thrift keeps OAuth on `server_hostname`). Credentials in the URI are rejected. |
 | `http_headers`    | `List[Tuple[str, str]]` | ✅ | ⚠️ | `None` | Extra headers sent on requests. Kernel filters `Authorization` and `x-databricks-org-id` because it manages them itself; other headers are forwarded. |
 | `user_agent_entry`| `str` |   ✅   |   ✅   | `None`        | Custom tag folded into the composed `User-Agent` on both. (`_user_agent_entry` is a deprecated alias that warns.)       |
 
@@ -93,7 +93,7 @@ to change without notice.
 | `oauth_jwt_algorithm` (OAuth M2M, JWT private key)  | `str`                |   ❌   |   ✅   | `RS256`                   | **Kernel-only.** JWT signing algorithm (`RS256`/`384`/`512`, `PS256`/`384`/`512`, `ES256`, `ES384`).                                                            |
 | `token_url` (OAuth M2M)                             | `str`                |   ❌   |   ✅   | `None` ⇒ OIDC discovery   | **Kernel-only.** OAuth IdP token endpoint override. Required for JWT M2M against an external-IdP-backed workspace (e.g. Entra ID for Azure Databricks), since Databricks-native OIDC does not advertise the `private_key_jwt` method. Applies to shared-secret M2M too. |
 | `oauth_scopes`                                      | `List[str]`          |   ❌   |   ✅   | `["sql","offline_access"]` for U2M | **Thrift ignores custom scopes** — it always uses the built-in scope set. Kernel honors custom scopes for U2M and M2M; an omitted M2M value uses the kernel's own default. |
-| `credentials_provider`                              | `CredentialsProvider`|   ✅   |   ❌   | `None`                    | Custom external credentials provider. **Rejected on the kernel path** (`NotSupportedError`) — it is an opaque token source, so the kernel cannot own the token lifecycle; use `oauth_client_id` + `oauth_client_secret` for M2M, or the Thrift backend. |
+| `credentials_provider`                              | `CredentialsProvider`|   ✅   |   ✅   | `None`                    | Custom external credentials provider. Takes precedence over `access_token` and `auth_type` on both backends. On Kernel the connector's provider chain (header caching, token federation with `identity_federation_client_id`, exchange fallback) runs as on Thrift and supplies the headers for every kernel request; combining it with `oauth_client_secret` or `oauth_jwt_key_file` raises `NotSupportedError`. |
 | `identity_federation_client_id`                     | `str`                |   ✅   |   ✅   | `None`                    | Workload identity / token-federation client id (kernel support added in #910).                                                                                 |
 | `experimental_oauth_persistence`                    | `OAuthPersistence`   |   ✅   |   ❌   | `None`                    | **Thrift-only.** The kernel owns its own token lifecycle and does not accept a persistence store.                                                              |
 | `oauth_token_cache_enabled`                         | `bool \| None`       |   ❌   |   ✅   | `None`                    | **Kernel-only, U2M-only.** Controls whether the kernel persists OAuth U2M refresh tokens to disk (AES-256 encrypted, in the OS config dir — `~/Library/Application Support/databricks-sql-kernel/oauth/` on macOS, `~/.config/databricks-sql-kernel/oauth/` on Linux; requires databricks-sql-kernel PR #283). **Disabled by default:** when unset (None) or False, the connector disables on-disk persistence (tokens in-memory only, matching Thrift); True enables the cache. Omitting it does **not** inherit the kernel's enabled-by-default. Distinct from `experimental_oauth_persistence` — this toggles the kernel's built-in encrypted storage, not a pluggable callback.  |
@@ -114,10 +114,10 @@ to change without notice.
 
 | Option                               | Type        | Thrift | Kernel | Default Value | Note                                                                                                                                            |
 | ------------------------------------ | ----------- | :----: | :----: | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `_socket_timeout`                    | `float` (s) |   ✅   |   ✅   | `900` (Thrift); `120` (kernel) | Thrift: socket send/recv/connect timeout. Kernel: total HTTP request deadline from connect through response-body completion. A positive value is forwarded; unset or `0` selects the kernel's 120s default. On the kernel path, `0` is neither unlimited nor an immediate timeout. |
+| `_socket_timeout`                    | `float` (s) |   ✅   |   ✅   | `900` (Thrift); `120` (kernel) | Thrift: socket send/recv/connect timeout. Kernel: total HTTP request deadline from connect through response-body completion. A positive value is forwarded; unset or `0` selects the kernel's 120s default. On the kernel path, `0` is neither unlimited nor an immediate timeout. For a Volume file transfer, the kernel uses it as an idle limit instead. |
 | `_pool_connections`                  | `int`       |   ⚠️   |   ❌   | `10`          | Number of pools in the shared Python HTTP client. On Thrift this affects auxiliary auth/feature-flag/telemetry traffic, not the separate Thrift query transport. Kernel-owned network traffic does not use this client. |
 | `_pool_maxsize`                      | `int`       |   ⚠️   |   ⚠️   | `20` (Python); `100` (kernel when unset) | Max idle connections retained per host. It configures the shared Python client but not the Thrift query transport. With kernel ≥ 1.1.0, a positive value also configures the kernel's Rust HTTP pool. Unset or `0` keeps each client's default. |
-| `_proxy_auth_method`                 | `str`       |   ✅   |   ❌   | `None`        | `basic` or `negotiate` (Kerberos). Applied to both Thrift query traffic and the shared Python client. It is not forwarded to the kernel's Rust transport. See [`docs/proxy.md`](docs/proxy.md). |
+| `_proxy_auth_method`                 | `str`       |   ✅   |   ✅   | `None`        | `basic` or `negotiate` (Kerberos). Applied to both Thrift query traffic and the shared Python client. On Kernel, `negotiate` sends the system proxy and Kerberos tokens (from `requests-kerberos`) to the kernel and fails the connection if no token can be created; unset and `basic` keep the kernel's own environment-proxy handling. See [`docs/proxy.md`](docs/proxy.md). |
 | `_retry_stop_after_attempts_count`   | `int`       |   ✅   |   ✅   | `30`          | Max attempts in a retry sequence. Bounded to `[1, 60]` on Thrift; forwarded to the kernel's retry policy.                                       |
 | `_retry_stop_after_attempts_duration`| `float` (s) |   ✅   |   ⚠️   | `900`         | Max total wall-clock seconds spent retrying. Kernel rounds to whole seconds.                                                                    |
 | `_retry_delay_min`                   | `float` (s) |   ✅   |   ⚠️   | `1`           | Minimum backoff delay. Kernel rounds to whole seconds and floors a positive sub-second value at one second.                                     |
@@ -127,6 +127,26 @@ to change without notice.
 | `_respect_server_retry_after_header` | `bool`      |   ✅   |   ❌   | `False`       | Honor the server's `Retry-After` header. Thrift-only.                                                                                           |
 | `_retry_max_redirects`               | `int`       |   ✅   |   ❌   | `None`        | Max HTTP redirects to follow (must be ≤ `_retry_stop_after_attempts_count`). Thrift-only.                                                       |
 | `_enable_v3_retries`                 | `bool`      |   ✅   |   ❌   | `True`        | Use the urllib3-based v3 retry policy; `False` selects the deprecated legacy policy. Thrift-only.                                               |
+
+### SOCKS proxies from environment variables
+
+The connector has no proxy URL parameter; both backends read proxies from the
+environment. The backends differ for SOCKS proxies:
+
+- **Kernel** (with a `databricks-sql-kernel` release that supports SOCKS) supports
+  only the `socks4://`, `socks4a://`, `socks5://` and `socks5h://` SOCKS schemes, in
+  `HTTPS_PROXY`, or in `ALL_PROXY` when `HTTPS_PROXY` is unset, for all kernel
+  traffic: queries, CloudFetch downloads and OAuth. `NO_PROXY` hosts connect
+  directly. `http://` and `https://` proxy URLs work as before. A value with an
+  unsupported scheme, such as bare `socks://`, is ignored: the kernel then uses
+  `ALL_PROXY` or connects directly. `socks5` and `socks4` resolve
+  the target host locally; `socks5h` and `socks4a` let the proxy resolve it. SOCKS5
+  credentials go in the URL userinfo (`socks5h://user:password@proxy:1080`;
+  percent-encode reserved characters). SOCKS4 has no password, and the user ID is
+  not sent. If a proxy with a supported scheme is unreachable or rejects the
+  credentials, the connection fails; it never falls back to a direct connection.
+- **Thrift** has no SOCKS support. A SOCKS `HTTPS_PROXY` fails with urllib3's
+  `ProxySchemeUnknown`, and `ALL_PROXY` is ignored, so Thrift connects directly.
 
 ## TLS / SSL
 
@@ -151,7 +171,7 @@ to change without notice.
 | ------------------------------------- | ------ | :----: | :----: | ------------- | ------------------------------------------------------------------------------------------------------------- |
 | `use_cloud_fetch`                     | `bool` |   ✅   |   ✅   | `True`        | Set `False` at connection creation to fetch complete results without cloud-storage downloads. On the kernel path, changing this attribute after connecting does not change result delivery. |
 | `max_download_threads`                | `int`  |   ✅   |   ✅   | `16` kernel, `10` Thrift | CloudFetch download window; on the kernel, counts downloading and queued chunks ahead of consumption, excluding consumer buffers. Not a byte limit. |
-| `enable_query_result_lz4_compression` | `bool` |   ✅   |   ❌   | `True`        | LZ4-compress result payloads. Not forwarded; the kernel handles compression internally.                       |
+| `enable_query_result_lz4_compression` | `bool` |   ✅   |   ✅   | `True`        | Request LZ4 compression for Arrow results. Set `False` to request uncompressed results. |
 | `_disable_pandas`                     | `bool` |   ✅   |   ✅   | `False`       | Skip the pandas-based Arrow→row deserialization and materialize rows directly with PyArrow. This is a **Python-side** result-conversion toggle, not a wire option: the kernel returns results as Arrow (`RecordBatch`es) and the connector runs the *same* `_convert_arrow_table` for both backends, so the flag is honored on the kernel path too. Affects only row fetches (`fetchone`/`fetchmany`/`fetchall`); the `fetch*_arrow` methods return the Arrow table unchanged regardless of this flag. |
 | `enable_geospatial_support`           | `bool` |   ❌   |   ✅   | `False` | Return GEOMETRY / GEOGRAPHY as `{"srid": int, "wkb": bytes}` values when `True`, or as WKT / EWKT strings when `False`. This is a local result conversion and is never forwarded to SEA. |
 | `_use_arrow_native_complex_types`     | `bool` |   ✅   |   ✅   | `True`        | Return `ARRAY`/`MAP`/`STRUCT` as native Arrow types instead of JSON strings. Forwarded to the kernel.         |
@@ -171,7 +191,7 @@ to change without notice.
 | `use_inline_params`           | `bool` \| `"silent"`              |   ✅   |   ✅   | `False`       | Render parameters inline (legacy) vs. native bound params (DBR 14.1+). Shared cursor code performs the rendering before dispatch, so both backends honor it identically. |
 | `ignore_transactions`         | `bool`                            |   ✅   |   ✅   | `True`        | When `True`: `commit()` is a no-op, `rollback()` raises `NotSupportedError`, and setting `autocommit` is a no-op.          |
 | `fetch_autocommit_from_server`| `bool`                            |   ✅   |   ✅   | `False`       | Query the server (`SET AUTOCOMMIT`) for autocommit state instead of returning the cached value.                           |
-| `staging_allowed_local_path`  | `str` \| `List[str]`              |   ✅   |   ❌   | `None`        | Local path(s) permitted for Unity Catalog Volume `PUT`/`GET`. **Thrift-only** — the kernel has no Volume API yet.          |
+| `staging_allowed_local_path`  | `str` \| `List[str]`              |   ✅   |   ✅   | `None`        | Local path(s) permitted for Unity Catalog Volume `PUT`/`GET`. The kernel also checks resolved symlink targets.             |
 
 ## Telemetry
 
@@ -204,18 +224,13 @@ are forwarded when supported by the installed kernel binding.
 2. `experimental_oauth_persistence` (custom OAuth token store).
 3. TLS-client-cert *authentication* (`_use_cert_as_auth`) — note the TLS
    *transport* options (`_tls_*`) themselves **are** honored on both backends.
-4. Result-transport tuning:
-   `enable_query_result_lz4_compression`.
-5. Arrow-native rendering for `_use_arrow_native_decimals` /
+4. Arrow-native rendering for `_use_arrow_native_decimals` /
    `_use_arrow_native_timestamps` (complex types **are** forwarded).
-6. `staging_allowed_local_path` (Volume `PUT`/`GET`).
-7. Retry fine-tuning beyond the four forwarded knobs: `_retry_delay_default`,
+5. Retry fine-tuning beyond the four forwarded knobs: `_retry_delay_default`,
    `_retry_dangerous_codes`, `_respect_server_retry_after_header`,
    `_retry_max_redirects`, `_enable_v3_retries`.
-8. `force_enable_telemetry`.
-9. `_port` and `_connection_uri`.
-10. `_pool_connections` and `_proxy_auth_method` do not configure the
-    kernel-owned network stack.
+6. `force_enable_telemetry`.
+7. `_pool_connections` does not configure the kernel-owned network stack.
 
 ### Supported on Kernel, missing / ignored on Thrift
 
@@ -225,6 +240,8 @@ are forwarded when supported by the installed kernel binding.
 2. Custom `oauth_scopes`.
 3. Kernel U2M encrypted token storage (`oauth_token_cache_enabled`).
 4. Telemetry flush interval (`telemetry_flush_interval_ms`).
+5. SOCKS proxies from `HTTPS_PROXY` / `ALL_PROXY` (see
+   [SOCKS proxies from environment variables](#socks-proxies-from-environment-variables)).
 
 ### Behavioral divergences to watch
 
@@ -232,7 +249,8 @@ are forwarded when supported by the installed kernel binding.
   Databricks OAuth U2M. Kernel requires an explicit U2M `auth_type` or another
   supported credential flow.
 - **Connection pooling / proxy**: `_pool_connections` configures only the
-  shared Python client and `_proxy_auth_method` is not forwarded to Kernel.
+  shared Python client. Of the `_proxy_auth_method` values, only `negotiate`
+  changes the kernel's proxy handling.
   `_pool_maxsize` also configures the kernel's Rust HTTP pool when positive and
   using kernel ≥ 1.1.0. A value of `0` is treated as unset: the Python client
   keeps 20 and the kernel keeps 100.
@@ -241,6 +259,13 @@ are forwarded when supported by the installed kernel binding.
 - **Telemetry**: Kernel owns its telemetry lifecycle. It does not honor
   `force_enable_telemetry`, and an omitted `enable_telemetry` or circuit-breaker
   setting uses the kernel's default.
+- **Volume `PUT`, `GET` and `REMOVE`**: Kernel runs the file transfer inside
+  `execute()`, or `get_async_execution_result()` for an async statement. It
+  resolves symlinks before checking local paths against
+  `staging_allowed_local_path`, and `_socket_timeout` is the transfer's idle
+  limit. Unlike Thrift, Kernel reads `staging_allowed_local_path` when the
+  connection opens, the instruction row stays readable after the transfer,
+  removing a missing object succeeds, and error messages come from the kernel.
 
 > All kernel-path behavior reflects the current **early-access** surface and is
 > subject to change. Generated against connector version `4.5.0`; the source of
