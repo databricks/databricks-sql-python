@@ -13,12 +13,15 @@ client touches (``Session``, ``KernelError``, ``Statement``,
 
 from __future__ import annotations
 
+import errno
+import io
 import sys
 import threading
 import types
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
-from unittest.mock import MagicMock
+from unittest.mock import call, MagicMock
 
 import pytest
 
@@ -185,6 +188,26 @@ def test_reraise_forwards_extended_status_attributes():
     assert out.diagnostic_info == "org.apache.spark...stack"
     assert out.display_message == "user-facing msg"
     assert out.error_details_json == '{"k":1}'
+
+
+def test_local_file_error_becomes_os_error():
+    err = _FakeKernelError(code="NotFound", message="No such file or directory")
+    err.local_os_error = errno.ENOENT
+    err.local_path = "/data/missing.csv"
+    out = kernel_client._reraise_kernel_error(err)
+    assert isinstance(out, FileNotFoundError)
+    assert out.errno == errno.ENOENT
+    assert out.filename == "/data/missing.csv"
+
+
+def test_volume_storage_http_error_is_operational_error():
+    err = _FakeKernelError(
+        code="NotFound", message="Volume storage request failed: HTTP 404"
+    )
+    err.error_code = "VOLUME_STORAGE_HTTP_ERROR"
+    out = kernel_client._reraise_kernel_error(err)
+    assert isinstance(out, OperationalError)
+    assert "HTTP 404" in str(out)
 
 
 def test_server_operation_error_populates_context_like_thrift():
@@ -539,6 +562,429 @@ def test_open_session_rejects_explicit_geospatial_option_with_old_kernel(
 def test_geospatial_option_rejects_non_bool():
     with pytest.raises(ValueError, match="must be a bool"):
         kernel_client._kernel_geospatial_kwargs("false")
+
+
+@pytest.mark.parametrize("port", [8443, 443, 0])
+def test_open_session_passes_port_to_kernel_as_port_kwarg(monkeypatch, port):
+    """A set ``_port`` reaches the binding as ``port=`` as is. The host is passed
+    unchanged: the kernel validates the port and applies it, not the driver."""
+    captured = {}
+
+    def fake_session(**kw):
+        captured.update(kw)
+        return MagicMock(session_id="sess-id")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        port=port,
+    )
+    c.open_session(session_configuration=None, catalog=None, schema=None)
+
+    assert captured["host"] == "example.cloud.databricks.com"
+    assert captured["port"] == port
+
+
+def test_open_session_sends_no_port_kwarg_without_a_port(monkeypatch):
+    """An unset ``_port`` sends no ``port`` kwarg, so the default path is unchanged."""
+    captured = {}
+
+    def fake_session(**kw):
+        captured.update(kw)
+        return MagicMock(session_id="sess-id")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+    )
+    c.open_session(session_configuration=None, catalog=None, schema=None)
+
+    assert "port" not in captured
+    assert captured["host"] == "example.cloud.databricks.com"
+
+
+def test_open_session_port_on_a_kernel_without_port_raises_not_supported(
+    monkeypatch,
+):
+    def fake_session_without_port(host, http_path, *, enable_geospatial_support=False):
+        raise AssertionError("must not construct a session")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session_without_port)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        port=8443,
+    )
+
+    with pytest.raises(NotSupportedError, match="newer databricks-sql-kernel"):
+        c.open_session(session_configuration=None, catalog=None, schema=None)
+
+
+class _CountingProvider(AccessTokenAuthProvider):
+    def __init__(self):
+        super().__init__("unused")
+        self.calls = 0
+
+    def add_headers(self, request_headers):
+        self.calls += 1
+        request_headers["Authorization"] = f"Bearer prov#{self.calls}"
+
+
+def _provider_client(provider):
+    return kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=provider,
+        ssl_options=None,
+        auth_options={"credentials_provider": object(), "access_token": "pat#1"},
+    )
+
+
+def test_open_session_passes_credentials_provider_as_header_provider(monkeypatch):
+    """The kernel gets the connector's provider as a callable, not a token snapshot."""
+    captured = {}
+
+    def fake_session(**kw):
+        captured.update(kw)
+        return MagicMock(session_id="sess-id")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    provider = _CountingProvider()
+    _provider_client(provider).open_session(
+        session_configuration=None, catalog=None, schema=None
+    )
+
+    assert captured["auth_type"] == "external"
+    assert "access_token" not in captured
+    assert provider.calls == 0
+    assert captured["header_provider"]() == {"Authorization": "Bearer prov#1"}
+    assert captured["header_provider"]() == {"Authorization": "Bearer prov#2"}
+
+
+def test_open_session_credentials_provider_on_an_old_kernel_raises_not_supported(
+    monkeypatch,
+):
+    def fake_session_without_header_provider(
+        host,
+        http_path,
+        *,
+        auth_type=None,
+        access_token=None,
+        enable_geospatial_support=False,
+    ):
+        raise AssertionError("must not construct a session")
+
+    monkeypatch.setattr(
+        kernel_client._kernel, "Session", fake_session_without_header_provider
+    )
+    with pytest.raises(
+        NotSupportedError,
+        match="credentials_provider requires a newer databricks-sql-kernel",
+    ):
+        _provider_client(_CountingProvider()).open_session(
+            session_configuration=None, catalog=None, schema=None
+        )
+
+
+_HOST = "example.cloud.databricks.com"
+
+
+@pytest.mark.parametrize(
+    "method, env, expected",
+    [
+        pytest.param(None, {"HTTPS_PROXY": "http://p:3128"}, {}, id="unset"),
+        pytest.param("", {"HTTPS_PROXY": "http://p:3128"}, {}, id="empty-is-unset"),
+        pytest.param("basic", {"HTTPS_PROXY": "http://u:pw@p:3128"}, {}, id="basic"),
+        pytest.param("negotiate", {}, {}, id="no-proxy"),
+        pytest.param(
+            "negotiate",
+            {"HTTPS_PROXY": "http://p.corp:3128", "NO_PROXY": ".databricks.com"},
+            {
+                "proxy_url": "http://p.corp:3128",
+                "token_host": "p.corp",
+                "proxy_bypass_hosts": ".databricks.com," + _HOST,
+            },
+            id="host-in-no-proxy-still-gets-proxy-and-bypass-list",
+        ),
+        pytest.param(
+            "negotiate",
+            {"ALL_PROXY": "http://a.corp:3128"},
+            {"proxy_url": "http://a.corp:3128", "token_host": "a.corp"},
+            id="all-proxy-fallback",
+        ),
+        pytest.param(
+            "negotiate",
+            {"HTTPS_PROXY": "http://p.corp:3128", "ALL_PROXY": "http://a.corp:3128"},
+            {"proxy_url": "http://p.corp:3128", "token_host": "p.corp"},
+            id="scheme-proxy-beats-all-proxy",
+        ),
+        pytest.param(
+            "negotiate",
+            {"HTTPS_PROXY": "http://p.corp:3128"},
+            {"proxy_url": "http://p.corp:3128", "token_host": "p.corp"},
+            id="proxy",
+        ),
+        pytest.param(
+            "negotiate",
+            {"HTTPS_PROXY": "http://u:pw@p.corp:3128"},
+            {"proxy_url": "http://p.corp:3128", "token_host": "p.corp"},
+            id="userinfo-dropped",
+        ),
+        pytest.param(
+            "negotiate",
+            {"HTTPS_PROXY": "http://p.corp:3128", "NO_PROXY": "localhost,.internal"},
+            {
+                "proxy_url": "http://p.corp:3128",
+                "token_host": "p.corp",
+                "proxy_bypass_hosts": "localhost,.internal",
+            },
+            id="bypass-list-forwarded",
+        ),
+        pytest.param("unknown", {}, {}, id="unknown-without-proxy-unchanged"),
+    ],
+)
+def test_open_session_proxy_kwargs(monkeypatch, method, env, expected):
+    """Only ``negotiate`` with an applicable proxy reaches the kernel."""
+    for name in (
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    tokens = []
+    monkeypatch.setattr(
+        kernel_client,
+        "negotiate_proxy_token",
+        lambda host: tokens.append(host) or b"tok",
+    )
+    captured = {}
+
+    def fake_session(*, proxy_negotiate_token=None, **kw):
+        captured.update(kw)
+        if proxy_negotiate_token is not None:
+            assert proxy_negotiate_token() == b"tok"
+            captured["token_host"] = tokens[-1]
+        sess = MagicMock()
+        sess.session_id = "sess-id"
+        return sess
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname=_HOST,
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        proxy_auth_method=method,
+    )
+    c.open_session(session_configuration=None, catalog=None, schema=None)
+
+    proxy = {k: v for k, v in captured.items() if k.startswith(("proxy", "token"))}
+    assert proxy == expected
+
+
+@pytest.mark.parametrize("method", ["Negotiate", "NEGOTIATE", "kerberos"])
+def test_unsupported_proxy_auth_method_raises_once_proxy_found(monkeypatch, method):
+    """Like Thrift, the value is case-sensitive and an unsupported one raises
+    only when a proxy applies."""
+    for name in ("ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://p.corp:3128")
+    with pytest.raises(ValueError, match="Unsupported proxy_auth_method"):
+        kernel_client._kernel_proxy_kwargs(_HOST, method)
+    monkeypatch.delenv("HTTPS_PROXY")
+    assert kernel_client._kernel_proxy_kwargs(_HOST, method) == {}
+
+
+def test_open_session_unsupported_proxy_auth_method_raises_plain_value_error(
+    monkeypatch,
+):
+    """open_session lets the ValueError through unwrapped, as on Thrift."""
+    for name in ("ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://p.corp:3128")
+
+    def fake_session(**kw):
+        raise AssertionError("must not construct a session")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname=_HOST,
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        proxy_auth_method="kerberos",
+    )
+    with pytest.raises(ValueError, match="Unsupported proxy_auth_method") as info:
+        c.open_session(session_configuration=None, catalog=None, schema=None)
+    assert type(info.value) is ValueError
+
+
+@pytest.mark.parametrize("bypassed", [True, False])
+def test_negotiate_system_bypass_list_covers_workspace_host(monkeypatch, bypassed):
+    """A macOS or Windows system proxy has no "no" entry; the workspace host is
+    added to the kernel bypass list when ``proxy_bypass()`` matches it."""
+    monkeypatch.setattr(
+        urllib.request, "getproxies", lambda: {"https": "http://p.corp:3128"}
+    )
+    checked = []
+    monkeypatch.setattr(
+        urllib.request,
+        "proxy_bypass",
+        lambda host: checked.append(host) or bypassed,
+    )
+    monkeypatch.setattr(
+        kernel_client, "_kernel_session_accepts_kwarg", lambda name: True
+    )
+
+    kwargs = kernel_client._kernel_proxy_kwargs(f"https://{_HOST}:8443", "negotiate")
+
+    assert kwargs["proxy_url"] == "http://p.corp:3128"
+    assert checked == [_HOST]
+    if bypassed:
+        assert kwargs["proxy_bypass_hosts"] == _HOST
+    else:
+        assert "proxy_bypass_hosts" not in kwargs
+
+
+@pytest.mark.parametrize(
+    "uri_host, env, expected_url",
+    [
+        pytest.param(
+            "https://example.cloud.databricks.com:8443",
+            {"HTTPS_PROXY": "http://p.corp:3128"},
+            "http://p.corp:3128",
+            id="uri-proxied",
+        ),
+        pytest.param(
+            "https://example.cloud.databricks.com:8443",
+            {
+                "HTTPS_PROXY": "http://p.corp:3128",
+                "NO_PROXY": "example.cloud.databricks.com",
+            },
+            "http://p.corp:3128",
+            id="uri-host-in-no-proxy-keeps-proxy",
+        ),
+        pytest.param(
+            "http://example.cloud.databricks.com",
+            {"HTTP_PROXY": "http://h.corp:3128", "HTTPS_PROXY": "http://p.corp:3128"},
+            "http://h.corp:3128",
+            id="uri-http-scheme",
+        ),
+    ],
+)
+def test_negotiate_proxy_kwargs_for_connection_uri_host(
+    monkeypatch, uri_host, env, expected_url
+):
+    """A ``_connection_uri`` host (``scheme://host:port``) is matched by its scheme
+    and bare hostname, like Thrift."""
+    for name in (
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(
+        kernel_client, "_kernel_session_accepts_kwarg", lambda name: True
+    )
+
+    kwargs = kernel_client._kernel_proxy_kwargs(uri_host, "negotiate")
+
+    assert kwargs.get("proxy_url") == expected_url
+
+
+def test_negotiate_proxy_with_old_kernel_fails_closed(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://p.corp:3128")
+    monkeypatch.delenv("ALL_PROXY", raising=False)
+    monkeypatch.delenv("all_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setattr(
+        kernel_client, "_kernel_session_accepts_kwarg", lambda name: False
+    )
+    with pytest.raises(NotSupportedError, match="newer databricks-sql-kernel"):
+        kernel_client._kernel_proxy_kwargs(_HOST, "negotiate")
+
+
+@pytest.mark.parametrize(
+    "header, expected",
+    [
+        pytest.param("Negotiate dG9r", b"tok", id="token"),
+        pytest.param(None, ValueError, id="no-header"),
+        pytest.param("Basic dG9r", ValueError, id="wrong-scheme"),
+        pytest.param(RuntimeError("No Kerberos credentials"), RuntimeError, id="gss"),
+    ],
+)
+def test_negotiate_proxy_token(monkeypatch, header, expected):
+    from databricks.sql.common import http_utils
+
+    calls = []
+
+    class FakeAuth:
+        def generate_request_header(self, response, host, is_preemptive=False):
+            calls.append((response, host, is_preemptive))
+            if isinstance(header, Exception):
+                raise header
+            return header
+
+    fake = types.ModuleType("requests_kerberos")
+    fake.HTTPKerberosAuth = FakeAuth  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "requests_kerberos", fake)
+    if isinstance(expected, bytes):
+        assert http_utils.negotiate_proxy_token("p.corp") == expected
+    else:
+        with pytest.raises(expected):
+            http_utils.negotiate_proxy_token("p.corp")
+    assert calls == [(None, "p.corp", True)]
+
+
+def test_negotiate_proxy_token_hides_spnego_token_logs(monkeypatch, caplog):
+    import logging
+
+    from databricks.sql.common import http_utils
+
+    fake = types.ModuleType("requests_kerberos")
+
+    class FakeAuth:
+        def generate_request_header(self, response, host, is_preemptive=False):
+            spnego_log = logging.getLogger("spnego._gss")
+            spnego_log.debug("GSSAPI step output: %s", "c2VjcmV0LXRva2Vu")
+            spnego_log.debug("other spnego detail")
+            return "Negotiate c2VjcmV0LXRva2Vu"
+
+    fake.HTTPKerberosAuth = FakeAuth  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "requests_kerberos", fake)
+    with caplog.at_level(logging.DEBUG):
+        assert http_utils.negotiate_proxy_token("p.corp") == b"secret-token"
+    assert "c2VjcmV0LXRva2Vu" not in caplog.text
+    assert "other spnego detail" in caplog.text
+
+
+def test_negotiate_proxy_token_requires_requests_kerberos(monkeypatch):
+    from databricks.sql.common import http_utils
+
+    monkeypatch.setitem(sys.modules, "requests_kerberos", None)
+    with pytest.raises(ImportError, match="requires the requests-kerberos package"):
+        http_utils.negotiate_proxy_token("p.corp")
 
 
 def test_open_session_passes_phase_7_telemetry_kwargs_to_kernel(monkeypatch):
@@ -1009,70 +1455,168 @@ def test_execute_command_forwards_row_limit(row_limit):
     stmt.set_row_limit.assert_called_once_with(row_limit)
 
 
-# ---------------------------------------------------------------------------
-# Staging / volume operations — fail loud (not silently no-op)
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("async_op", [False, True])
+def test_execute_command_forwards_lz4_compression_before_dispatch(async_op):
+    client = _make_client()
+    client._kernel_session = MagicMock()
+    cursor = MagicMock(arraysize=100, buffer_size_bytes=1024)
+    cases = [(True, True), (False, False), (0, False)]
+    statements = [MagicMock() for _ in cases]
+    client._kernel_session.statement.side_effect = statements
 
-
-@pytest.mark.parametrize(
-    "operation",
-    [
-        "PUT '/local/f.csv' INTO '/Volumes/c/s/v/f.csv'",
-        "  put '/local/f' into '/Volumes/...'",  # leading ws + lowercase
-        "GET '/Volumes/c/s/v/f' TO '/local/f'",
-        "REMOVE '/Volumes/c/s/v/f'",
-    ],
-)
-def test_staging_operation_raises_not_supported(operation):
-    """Volume/staging PUT/GET/REMOVE must FAIL LOUD on the kernel path
-    (the kernel can't perform the presigned-URL transfer; silently
-    no-opping would make ETL ingest stale/missing data)."""
-    c = _make_client()
-    c._kernel_session = MagicMock()
-    cursor = MagicMock()
-    cursor.arraysize = 100
-    cursor.buffer_size_bytes = 1024
-
-    with pytest.raises(NotSupportedError, match="staging"):
-        c.execute_command(
-            operation=operation,
+    for stmt, (value, expected) in zip(statements, cases):
+        stmt.execute.return_value = MagicMock(
+            statement_id="stmt-id",
+            arrow_schema=MagicMock(return_value=pa.schema([("x", pa.int64())])),
+        )
+        stmt.submit.return_value.statement_id = "stmt-id"
+        client.execute_command(
+            operation="SELECT 1",
             session_id=MagicMock(),
             max_rows=1,
             max_bytes=1,
-            lz4_compression=False,
+            lz4_compression=value,
             cursor=cursor,
-            use_cloud_fetch=False,
+            use_cloud_fetch=True,
             parameters=[],
-            async_op=False,
+            async_op=async_op,
             enforce_embedded_schema_correctness=False,
         )
 
+        dispatch = call.submit() if async_op else call.execute()
+        stmt.set_lz4_compression.assert_called_once_with(expected)
+        assert stmt.set_lz4_compression.call_args.args[0] is expected
+        assert stmt.method_calls.index(call.set_lz4_compression(expected)) < (
+            stmt.method_calls.index(dispatch)
+        )
+
+
+# ---------------------------------------------------------------------------
+# Volume operations
+# ---------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize(
-    "operation, is_staging",
+    "staging_allowed_local_path, paths",
+    [(None, []), ("/data", ["/data"]), (["/a", "/b"], ["/a", "/b"])],
+)
+def test_open_session_passes_volume_allowed_paths_to_kernel(
+    monkeypatch, staging_allowed_local_path, paths
+):
+    captured = {}
+
+    def fake_session(**kw):
+        captured.update(kw)
+        sess = MagicMock()
+        sess.session_id = "sess-id"
+        return sess
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    c = kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=AccessTokenAuthProvider("dapi-test"),
+        ssl_options=None,
+        staging_allowed_local_path=staging_allowed_local_path,
+    )
+
+    c.open_session(session_configuration=None, catalog=None, schema=None)
+
+    assert captured["volume_allowed_paths"] == paths
+
+
+@pytest.mark.parametrize("async_op", [False, True])
+@pytest.mark.parametrize(
+    "make_input_stream, input_bytes",
     [
-        ("PUT '/f' INTO '/v'", True),
-        ("get '/v' to '/f'", True),
-        ("REMOVE '/v'", True),
-        # Comment-prefixed staging ops MUST still be caught — otherwise
-        # they slip into the silent-no-op bug this guard exists to close
-        # (regression: review #1 on PR #825). ETL scripts commonly
-        # prefix statements with comments.
-        ("-- upload the file\nPUT '/f' INTO '/v'", True),
-        ("/* staging */ PUT '/f' INTO '/v'", True),
-        ("/* c1 */\n  -- c2\n  get '/v' to '/f'", True),  # mixed, multiple
-        ("   \n\t PUT '/f' INTO '/v'", True),  # leading whitespace only
-        ("SELECT 'GET' AS x", False),  # word appears but not leading verb
-        ("SELECT * FROM puts", False),
-        ("-- PUT in a comment\nSELECT 1", False),  # verb only in comment
-        ("/* PUT */ SELECT 1", False),
-        ("INSERT INTO t VALUES (1)", False),
-        ("", False),
-        ("-- just a comment", False),  # comment only, no statement
+        (lambda: None, None),
+        (lambda: io.BytesIO(b"\x00bytes"), b"\x00bytes"),
+        (lambda: io.StringIO("text"), b"text"),
     ],
 )
-def test_is_staging_statement(operation, is_staging):
-    assert kernel_client._is_staging_statement(operation) is is_staging
+def test_execute_command_sets_volume_input_before_dispatch(
+    make_input_stream, input_bytes, async_op
+):
+    client = _make_client()
+    client._kernel_session = MagicMock()
+    stmt = client._kernel_session.statement.return_value
+    stmt.execute.return_value = MagicMock(
+        statement_id="stmt-id",
+        arrow_schema=MagicMock(return_value=pa.schema([("x", pa.int64())])),
+    )
+    stmt.submit.return_value.statement_id = "stmt-id"
+
+    client.execute_command(
+        operation="PUT '__input_stream__' INTO '/Volumes/c/s/v/f'",
+        session_id=MagicMock(),
+        max_rows=1,
+        max_bytes=1,
+        lz4_compression=False,
+        cursor=MagicMock(arraysize=100, buffer_size_bytes=1024),
+        use_cloud_fetch=True,
+        parameters=[],
+        async_op=async_op,
+        enforce_embedded_schema_correctness=False,
+        input_stream=make_input_stream(),
+    )
+
+    dispatch = call.submit() if async_op else call.execute()
+    if input_bytes is None:
+        stmt.set_volume_input.assert_not_called()
+    else:
+        upload = call.set_volume_input(input_bytes)
+        assert stmt.method_calls.index(upload) < stmt.method_calls.index(dispatch)
+
+
+def _execute_sync(client, operation, cursor=None, input_stream=None):
+    return client.execute_command(
+        operation=operation,
+        session_id=MagicMock(),
+        max_rows=1,
+        max_bytes=1,
+        lz4_compression=False,
+        cursor=cursor or MagicMock(arraysize=100, buffer_size_bytes=1024),
+        use_cloud_fetch=True,
+        parameters=[],
+        async_op=False,
+        enforce_embedded_schema_correctness=False,
+        input_stream=input_stream,
+    )
+
+
+def test_execute_command_reads_input_stream_only_for_a_stream_put():
+    client = _make_client()
+    client._kernel_session = MagicMock()
+    stmt = client._kernel_session.statement.return_value
+    stmt.execute.return_value = MagicMock(
+        statement_id="stmt-id",
+        arrow_schema=MagicMock(return_value=pa.schema([("x", pa.int64())])),
+    )
+    stream = io.BytesIO(b"bytes")
+
+    _execute_sync(client, "SELECT 1", input_stream=stream)
+
+    stmt.set_volume_input.assert_not_called()
+    assert stream.tell() == 0
+
+
+def test_execute_command_rewinds_input_stream_when_execute_fails():
+    client = _make_client()
+    client._kernel_session = MagicMock()
+    stmt = client._kernel_session.statement.return_value
+    stmt.execute.side_effect = RuntimeError("volume not found")
+    stream = io.BytesIO(b"xbytes")
+    stream.seek(1)
+
+    with pytest.raises(OperationalError):
+        _execute_sync(
+            client,
+            "PUT '__input_stream__' INTO '/Volumes/c/s/v/f'",
+            input_stream=stream,
+        )
+
+    stmt.set_volume_input.assert_called_once_with(b"bytes")
+    assert stream.tell() == 1
 
 
 # ---------------------------------------------------------------------------
