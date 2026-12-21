@@ -3,6 +3,7 @@ try:
 except ImportError:
     pyarrow = None
 import unittest
+from concurrent.futures import Future
 import pytest
 from unittest.mock import MagicMock, patch, Mock
 
@@ -88,6 +89,34 @@ class CloudFetchQueueSuite(unittest.TestCase):
         assert len(queue.download_manager._pending_links) == 10
         assert len(queue.download_manager._download_tasks) == 0
         mock_create_next_table.assert_called()
+
+    @patch("databricks.sql.utils.create_arrow_table_from_arrow_file")
+    @patch("concurrent.futures.ThreadPoolExecutor.submit")
+    def test_failed_download_does_not_advance_queue(self, submit, decode):
+        decode.return_value = self.make_arrow_table()
+        for has_later_file in (True, False):
+            with self.subTest(has_later_file=has_later_file):
+                first, failed, later = Future(), Future(), Future()
+                first.set_result(Mock(file_bytes=b"first", start_row_offset=0, row_count=4))
+                failed.set_exception(OSError("chunk unavailable"))
+                later.set_result(Mock(file_bytes=b"later", start_row_offset=8, row_count=4))
+                tasks = [first, failed, later] if has_later_file else [first, failed]
+                submit.side_effect = tasks
+                links = [
+                    self.create_result_link(start_row_offset=4 * i, row_count=4)
+                    for i in range(len(tasks))
+                ]
+                decode.reset_mock()
+                queue = self.create_queue(result_links=links)
+                try:
+                    with self.assertRaisesRegex(OSError, "chunk unavailable"):
+                        queue.next_n_rows(4)
+                    with self.assertRaisesRegex(OSError, "chunk unavailable"):
+                        queue.remaining_rows()
+                    decode.assert_called_once()
+                    self.assertEqual(queue.start_row_index, 4)
+                finally:
+                    queue.close()
 
     def test_initializer_no_links_to_add(self):
         schema_bytes = MagicMock()

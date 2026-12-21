@@ -66,8 +66,8 @@ class ResultFileDownloadManager:
         This function gets the next downloaded file in which its rows start at the specified next_row_offset
         in relation to the full result. File downloads are scheduled if not already, and once the correct
         download handler is located, the function waits for the download status and returns the resulting file.
-        If there are no more downloads, a download was not successful, or the correct file could not be located,
-        this function shuts down the thread pool and returns None.
+        If there are no more downloads, shut down the thread pool and return None.
+        A failed download raises its exception on this and subsequent reads.
 
         Args:
             next_row_offset (int): The offset of the starting row of the next file we want data from.
@@ -81,11 +81,10 @@ class ResultFileDownloadManager:
             self._shutdown_manager()
             return None
 
-        task = self._download_tasks.pop(0)
-        # Future's `result()` method will wait for the call to complete, and return
-        # the value returned by the call. If the call throws an exception - `result()`
-        # will throw the same exception
-        file = task.result()
+        # Advance only after a successful download. Removing a failed future
+        # would let the next fetch silently skip its rows or report end of data.
+        file = self._download_tasks[0].result()
+        self._download_tasks.pop(0)
         if (next_row_offset < file.start_row_offset) or (
             next_row_offset > file.start_row_offset + file.row_count
         ):
