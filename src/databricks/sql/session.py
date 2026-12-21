@@ -5,9 +5,16 @@ from urllib.parse import urlsplit
 from typing import Dict, Tuple, List, Optional, Any, Type, TYPE_CHECKING
 
 from databricks.sql.types import SSLOptions
-from databricks.sql.auth.auth import get_python_sql_connector_auth_provider
+from databricks.sql.auth.auth import (
+    get_python_sql_connector_auth_provider,
+    normalize_host_name,
+)
 from databricks.sql.auth.authenticators import AccessTokenAuthProvider
-from databricks.sql.auth.common import ClientContext
+from databricks.sql.auth.common import AuthType, ClientContext
+from databricks.sql.auth.endpoint import (
+    AzureOAuthEndpointCollection,
+    get_oauth_endpoints,
+)
 from databricks.sql.exc import SessionAlreadyClosedError, DatabaseError, RequestError
 from databricks.sql import __version__
 from databricks.sql import USER_AGENT_NAME
@@ -46,6 +53,32 @@ def __getattr__(name: str) -> Any:
 
         return SeaDatabricksClient
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _kernel_oauth_persistence(server_hostname: str, kwargs: dict) -> Any:
+    """The caller's token store for the kernel's U2M flow, or ``None``.
+
+    On Thrift, ``azure-oauth`` and some Azure hosts run the Entra flow, which has
+    its own client and tokens. The kernel runs the in-house workspace flow for
+    them, so sharing a store keyed by host would hand each side the other's
+    refresh token. Those connections keep their tokens in memory instead.
+    """
+    persistence = kwargs.get("experimental_oauth_persistence")
+    auth_type = kwargs.get("auth_type")
+    if persistence is None or auth_type not in (
+        AuthType.DATABRICKS_OAUTH.value,
+        AuthType.AZURE_OAUTH.value,
+    ):
+        return persistence
+    use_azure_auth = auth_type == AuthType.AZURE_OAUTH.value
+    endpoints = get_oauth_endpoints(normalize_host_name(server_hostname), use_azure_auth)
+    if isinstance(endpoints, AzureOAuthEndpointCollection):
+        logger.warning(
+            "experimental_oauth_persistence is not used with Azure Entra OAuth on the "
+            "kernel path; tokens are kept in memory"
+        )
+        return None
+    return persistence
 
 
 def _kernel_endpoint(
@@ -271,6 +304,15 @@ class Session:
                 # This is forwarded to the kernel's pyo3 Session as token_cache_enabled
                 # on the oauth-u2m auth branch only.
                 "oauth_token_cache_enabled": kwargs.get("oauth_token_cache_enabled"),
+                # Custom U2M token store (the Thrift-era OAuthPersistence object).
+                # Used by the kernel auth bridge only for the U2M branch, where it
+                # becomes the kernel's token store; other auth types ignore it, as
+                # Thrift does. The host key is the connector's own hostname, as on
+                # Thrift, not the kernel host, which _port and _connection_uri change.
+                "experimental_oauth_persistence": _kernel_oauth_persistence(
+                    server_hostname, kwargs
+                ),
+                "oauth_persistence_hostname": normalize_host_name(server_hostname),
                 # Azure Entra SP credentials for the azure-sp-m2m path. The
                 # kernel owns Azure resolution (endpoint/scope/tenant discovery),
                 # so these raw kwargs are the only source; without threading them

@@ -510,6 +510,15 @@ class KernelDatabricksClient(DatabricksClient):
                     "credentials_provider requires a newer databricks-sql-kernel "
                     "wheel that accepts a header provider."
                 )
+            # An older wheel rejects the unknown kwarg with a TypeError at
+            # construction; fail here with a message that names the cause.
+            if "token_store" in auth_kwargs and not (
+                _kernel_session_accepts_kwarg("token_store")
+            ):
+                raise NotSupportedError(
+                    "experimental_oauth_persistence requires a newer databricks-sql-kernel "
+                    "wheel that accepts a token store."
+                )
             # Translate the connector's SSLOptions into the kernel's
             # ``tls_*`` Session kwargs. Empty when TLS is at defaults.
             tls_kwargs = _kernel_tls_kwargs(self._ssl_options)

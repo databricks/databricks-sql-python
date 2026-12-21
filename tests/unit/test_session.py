@@ -683,6 +683,50 @@ class TestKernelTransportOptionsThreading:
             finally:
                 conn.close()
 
+    def test_experimental_oauth_persistence_threaded_into_kernel_auth_options(self):
+        # The persistence object must reach the kernel auth bridge via auth_options;
+        # without this mapping a caller's store would be silently dropped on the
+        # kernel path and U2M would fall back to the disk cache.
+        import sys
+        import types
+
+        from databricks.sql.experimental.oauth_persistence import OAuthPersistenceCache
+
+        pytest.importorskip(
+            "pyarrow",
+            reason="kernel client module imports pyarrow at load",
+        )
+
+        fake = types.ModuleType("databricks_sql_kernel")
+        fake.KernelError = type("KernelError", (Exception,), {})
+        fake.Session = MagicMock()
+        persistence = OAuthPersistenceCache()
+
+        with patch.dict(sys.modules, {"databricks_sql_kernel": fake}), patch(
+            "databricks.sql.backend.kernel.client.KernelDatabricksClient"
+        ) as mock_kernel_client, patch(
+            "%s.session.get_python_sql_connector_auth_provider" % self.PACKAGE
+        ):
+            instance = mock_kernel_client.return_value
+            instance.open_session.return_value = SessionId(
+                BackendType.SEA, "sess-id", None
+            )
+
+            conn = databricks.sql.connect(
+                server_hostname="foo",
+                http_path="/sql/1.0/warehouses/abc",
+                use_kernel=True,
+                auth_type="databricks-oauth",
+                experimental_oauth_persistence=persistence,
+                enable_telemetry=False,
+            )
+            try:
+                _, kwargs = mock_kernel_client.call_args
+                opts = kwargs["auth_options"]
+                assert opts["experimental_oauth_persistence"] is persistence
+            finally:
+                conn.close()
+
 
 class TestKernelTelemetryOptionsThreading:
     """The kernel path must forward telemetry options from connect()
@@ -1613,3 +1657,104 @@ def test_kernel_embedded_port_wins_over_explicit_port():
     assert received.get("embedded") == b"\x16", received
     assert "explicit" not in received, received
     assert "explicit_error" in received, received
+
+
+class TestKernelOAuthPersistenceSelection:
+    """The kernel token store is keyed by the connector's hostname, and is left out
+    for Azure Entra OAuth, whose tokens the kernel's in-house flow must not share."""
+
+    @staticmethod
+    def _captured_auth_options(caplog=None, **connect_kwargs):
+        import sys
+        import types
+
+        pytest.importorskip(
+            "pyarrow",
+            reason="kernel client module imports pyarrow at load",
+        )
+        fake = types.ModuleType("databricks_sql_kernel")
+        fake.KernelError = type("KernelError", (Exception,), {})
+        fake.Session = MagicMock()
+        with patch.dict(sys.modules, {"databricks_sql_kernel": fake}), patch(
+            "databricks.sql.backend.kernel.client.KernelDatabricksClient"
+        ) as mock_kernel_client, patch(
+            "databricks.sql.session.get_python_sql_connector_auth_provider"
+        ):
+            mock_kernel_client.return_value.open_session.return_value = SessionId(
+                BackendType.SEA, "sess-id", None
+            )
+            conn = databricks.sql.connect(
+                use_kernel=True,
+                enable_telemetry=False,
+                http_path="/sql/1.0/warehouses/abc",
+                **connect_kwargs,
+            )
+            try:
+                _, kwargs = mock_kernel_client.call_args
+                return kwargs["auth_options"]
+            finally:
+                conn.close()
+
+    @staticmethod
+    def _persistence():
+        from databricks.sql.experimental.oauth_persistence import OAuthPersistenceCache
+
+        return OAuthPersistenceCache()
+
+    def test_key_is_the_connector_hostname_normalized_as_on_thrift(self):
+        opts = self._captured_auth_options(
+            server_hostname="dbc.cloud.databricks.com",
+            auth_type="databricks-oauth",
+            experimental_oauth_persistence=self._persistence(),
+        )
+        assert opts["oauth_persistence_hostname"] == "https://dbc.cloud.databricks.com/"
+
+    def test_port_does_not_change_the_key(self):
+        opts = self._captured_auth_options(
+            server_hostname="dbc.cloud.databricks.com",
+            _port=8443,
+            auth_type="databricks-oauth",
+            experimental_oauth_persistence=self._persistence(),
+        )
+        assert opts["oauth_persistence_hostname"] == "https://dbc.cloud.databricks.com/"
+        assert opts["experimental_oauth_persistence"] is not None
+
+    def test_connection_uri_does_not_change_the_key(self):
+        opts = self._captured_auth_options(
+            server_hostname="dbc.cloud.databricks.com",
+            _connection_uri="https://other.cloud.databricks.com:8443/sql/1.0/warehouses/abc",
+            auth_type="databricks-oauth",
+            experimental_oauth_persistence=self._persistence(),
+        )
+        assert opts["oauth_persistence_hostname"] == "https://dbc.cloud.databricks.com/"
+
+    def test_azure_entra_oauth_does_not_forward_the_store(self, caplog):
+        with caplog.at_level("WARNING", logger="databricks.sql.session"):
+            opts = self._captured_auth_options(
+                server_hostname="adb-1.2.azuredatabricks.net",
+                auth_type="azure-oauth",
+                experimental_oauth_persistence=self._persistence(),
+            )
+        assert opts["experimental_oauth_persistence"] is None
+        assert "Azure Entra OAuth on the kernel path" in caplog.text
+
+    def test_unsupported_azure_host_with_databricks_oauth_uses_entra(self, caplog):
+        # .databricks.azure.cn is not an in-house OAuth domain, so Thrift runs
+        # the Entra flow here even for databricks-oauth.
+        with caplog.at_level("WARNING", logger="databricks.sql.session"):
+            opts = self._captured_auth_options(
+                server_hostname="adb-1.2.databricks.azure.cn",
+                auth_type="databricks-oauth",
+                experimental_oauth_persistence=self._persistence(),
+            )
+        assert opts["experimental_oauth_persistence"] is None
+        assert "Azure Entra OAuth on the kernel path" in caplog.text
+
+    def test_in_house_azure_host_with_databricks_oauth_forwards_the_store(self):
+        persistence = self._persistence()
+        opts = self._captured_auth_options(
+            server_hostname="adb-1.2.azuredatabricks.net",
+            auth_type="databricks-oauth",
+            experimental_oauth_persistence=persistence,
+        )
+        assert opts["experimental_oauth_persistence"] is persistence
