@@ -1966,10 +1966,12 @@ class Cursor:
                 session_id_hex=self.connection.get_session_id_hex(),
             )
 
-    def fetchmany_arrow(self, size) -> "pyarrow.Table":
+    def fetchmany_arrow(self, size: Optional[int] = None) -> "pyarrow.Table":
         self._check_not_closed()
         if self.active_result_set:
-            return self.active_result_set.fetchmany_arrow(size)
+            return self.active_result_set.fetchmany_arrow(
+                self.arraysize if size is None else size
+            )
         else:
             raise ProgrammingError(
                 "There is no active result set",

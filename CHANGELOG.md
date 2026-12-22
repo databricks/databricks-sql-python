@@ -1,7 +1,7 @@
 # Release History
 
 # Unreleased
-- Use the current cursor arraysize when calling `fetchmany()` without a size, as documented.
+- Use the current cursor arraysize when calling `fetchmany()` or `fetchmany_arrow()` without a size, as documented.
 - Support `_proxy_auth_method="negotiate"` (Kerberos proxy authentication) on kernel connections. It requires the `requests-kerberos` package.
 - Support Volume `PUT`, `GET` and `REMOVE` on kernel connections (`use_kernel=True`), including `input_stream` uploads. Local paths must be within `staging_allowed_local_path`.
 
