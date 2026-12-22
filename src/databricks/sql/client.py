@@ -1927,14 +1927,14 @@ class Cursor:
                 session_id_hex=self.connection.get_session_id_hex(),
             )
 
-    def fetchmany(self, size: int) -> List[Row]:
+    def fetchmany(self, size: Optional[int] = None) -> List[Row]:
         """
         Fetch the next set of rows of a query result, returning a sequence of sequences (e.g. a
         list of tuples).
 
         An empty sequence is returned when no more rows are available.
 
-        The number of rows to fetch per call is specified by the parameter n_rows. If it is not
+        The number of rows to fetch per call is specified by the parameter size. If it is not
         given, the cursor's arraysize determines the number of rows to be fetched. The method
         should try to fetch as many rows as indicated by the size parameter. If this is not
         possible due to the specified number of rows not being available, fewer rows may be
@@ -1945,7 +1945,9 @@ class Cursor:
         """
         self._check_not_closed()
         if self.active_result_set:
-            return self.active_result_set.fetchmany(size)
+            return self.active_result_set.fetchmany(
+                self.arraysize if size is None else size
+            )
         else:
             raise ProgrammingError(
                 "There is no active result set",

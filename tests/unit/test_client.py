@@ -338,6 +338,19 @@ class ClientTestSuite(unittest.TestCase):
             cursor.fetchall()
             self.assertIn("closed", e.msg)
 
+    def test_fetchmany_defaults_to_current_arraysize(self):
+        cursor = client.Cursor(Mock(), Mock())
+        result = Mock()
+        cursor.active_result_set = result
+        cursor.arraysize = 7
+
+        self.assertIs(cursor.fetchmany(), result.fetchmany.return_value)
+        result.fetchmany.assert_called_once_with(7)
+        cursor.fetchmany(0)
+        result.fetchmany.assert_called_with(0)
+        cursor.fetchmany(3)
+        result.fetchmany.assert_called_with(3)
+
     def test_negative_fetch_throws_exception(self):
         mock_backend = Mock()
         mock_backend.fetch_results.return_value = (Mock(), False, 0)
