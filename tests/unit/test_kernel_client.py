@@ -694,6 +694,66 @@ def test_open_session_credentials_provider_on_an_old_kernel_raises_not_supported
         )
 
 
+def _u2m_persistence_client(persistence):
+    return kernel_client.KernelDatabricksClient(
+        server_hostname="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/abc",
+        auth_provider=None,
+        ssl_options=None,
+        auth_options={
+            "auth_type": "databricks-oauth",
+            "experimental_oauth_persistence": persistence,
+            "oauth_persistence_hostname": "https://example.cloud.databricks.com/",
+        },
+    )
+
+
+def test_open_session_forwards_persistence_as_token_store(monkeypatch):
+    from databricks.sql.backend.kernel.auth_bridge import _KernelTokenStore
+    from databricks.sql.experimental.oauth_persistence import OAuthPersistenceCache
+
+    captured = {}
+
+    def fake_session(**kw):
+        captured.update(kw)
+        return MagicMock(session_id="sess-id")
+
+    monkeypatch.setattr(kernel_client._kernel, "Session", fake_session)
+    persistence = OAuthPersistenceCache()
+    _u2m_persistence_client(persistence).open_session(
+        session_configuration=None, catalog=None, schema=None
+    )
+
+    assert captured["auth_type"] == "oauth-u2m"
+    assert isinstance(captured["token_store"], _KernelTokenStore)
+    assert captured["token_store"]._persistence is persistence
+    assert captured["token_store"]._hostname == (
+        "https://example.cloud.databricks.com/"
+    )
+
+
+def test_open_session_persistence_on_an_old_kernel_raises_not_supported(monkeypatch):
+    # An old wheel has no token store; dropping it would run the browser flow
+    # with no persistence, so the open must fail instead.
+    from databricks.sql.experimental.oauth_persistence import OAuthPersistenceCache
+
+    def fake_session_without_token_store(
+        host, http_path, *, auth_type=None, enable_geospatial_support=False
+    ):
+        raise AssertionError("must not construct a session")
+
+    monkeypatch.setattr(
+        kernel_client._kernel, "Session", fake_session_without_token_store
+    )
+    with pytest.raises(
+        NotSupportedError,
+        match="experimental_oauth_persistence requires a newer databricks-sql-kernel",
+    ):
+        _u2m_persistence_client(OAuthPersistenceCache()).open_session(
+            session_configuration=None, catalog=None, schema=None
+        )
+
+
 _HOST = "example.cloud.databricks.com"
 
 
