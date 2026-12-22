@@ -58,10 +58,11 @@ def __getattr__(name: str) -> Any:
 def _kernel_oauth_persistence(server_hostname: str, kwargs: dict) -> Any:
     """The caller's token store for the kernel's U2M flow, or ``None``.
 
-    On Thrift, ``azure-oauth`` and some Azure hosts run the Entra flow, which has
-    its own client and tokens. The kernel runs the in-house workspace flow for
-    them, so sharing a store keyed by host would hand each side the other's
-    refresh token. Those connections keep their tokens in memory instead.
+    On Thrift, ``azure-oauth`` always uses the Azure client ID (with Entra on
+    Azure hosts), and ``databricks-oauth`` runs the Entra flow on some Azure
+    hosts. The kernel uses its own client for both, so sharing a store keyed by
+    host would hand each side a refresh token issued to the other client. Those
+    connections do not use the store.
     """
     persistence = kwargs.get("experimental_oauth_persistence")
     auth_type = kwargs.get("auth_type")
@@ -70,12 +71,13 @@ def _kernel_oauth_persistence(server_hostname: str, kwargs: dict) -> Any:
         AuthType.AZURE_OAUTH.value,
     ):
         return persistence
-    use_azure_auth = auth_type == AuthType.AZURE_OAUTH.value
-    endpoints = get_oauth_endpoints(normalize_host_name(server_hostname), use_azure_auth)
-    if isinstance(endpoints, AzureOAuthEndpointCollection):
+    if auth_type == AuthType.AZURE_OAUTH.value or isinstance(
+        get_oauth_endpoints(normalize_host_name(server_hostname), False),
+        AzureOAuthEndpointCollection,
+    ):
         logger.warning(
-            "experimental_oauth_persistence is not used with Azure Entra OAuth on the "
-            "kernel path; tokens are kept in memory"
+            "experimental_oauth_persistence is not used with azure-oauth or Azure "
+            "Entra OAuth on the kernel path; the kernel does not share those tokens"
         )
         return None
     return persistence

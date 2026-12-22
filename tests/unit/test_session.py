@@ -1738,6 +1738,17 @@ class TestKernelOAuthPersistenceSelection:
         assert opts["experimental_oauth_persistence"] is None
         assert "Azure Entra OAuth on the kernel path" in caplog.text
 
+    def test_azure_oauth_on_a_non_azure_host_does_not_forward_the_store(self, caplog):
+        # Thrift still uses the Azure client ID here, against in-house endpoints.
+        with caplog.at_level("WARNING", logger="databricks.sql.session"):
+            opts = self._captured_auth_options(
+                server_hostname="dbc.cloud.databricks.com",
+                auth_type="azure-oauth",
+                experimental_oauth_persistence=self._persistence(),
+            )
+        assert opts["experimental_oauth_persistence"] is None
+        assert "azure-oauth" in caplog.text
+
     def test_unsupported_azure_host_with_databricks_oauth_uses_entra(self, caplog):
         # .databricks.azure.cn is not an in-house OAuth domain, so Thrift runs
         # the Entra flow here even for databricks-oauth.
