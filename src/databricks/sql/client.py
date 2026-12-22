@@ -392,6 +392,9 @@ class Connection:
         # use_cloud_fetch
         # Enable use of cloud fetch to extract large query results in parallel via cloud storage
 
+        if server_hostname:
+            server_hostname = server_hostname.strip()
+
         logger.debug(
             "Connection.__init__(server_hostname=%s, http_path=%s)",
             server_hostname,
