@@ -22,6 +22,7 @@ from typing import Iterator
 import datetime
 import decimal
 import gc
+import os
 import threading
 import time
 from ssl import SSLContext, CERT_NONE, CERT_REQUIRED, create_default_context
@@ -396,3 +397,26 @@ def _paused_gc() -> Iterator[None]:
                 _gc_pause_depth -= 1
                 if _gc_pause_depth == 0 and _gc_enabled_before_pause:
                     gc.enable()
+
+
+def _end_gc_pause_in_child() -> None:
+    """End the pause in a forked child, where its callers on other threads never exit.
+
+    Runs with ``_gc_pause_lock`` held since before the fork, so the copied pause state
+    is never mid-update. The copied lock is reinitialized rather than released, as the
+    standard library does for its own module locks in forked children.
+    """
+    global _gc_pause_depth
+    if _gc_pause_depth > 0:
+        _gc_pause_depth = 0
+        if _gc_enabled_before_pause:
+            gc.enable()
+    _gc_pause_lock._at_fork_reinit()  # type: ignore[attr-defined]  # not in typeshed
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_gc_pause_lock.acquire,
+        after_in_parent=_gc_pause_lock.release,
+        after_in_child=_end_gc_pause_in_child,
+    )

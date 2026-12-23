@@ -2,6 +2,7 @@
 
 import gc
 import math
+import os
 import pickle
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -112,6 +113,14 @@ def restore_gc_state():
         gc.disable()
 
 
+@pytest.fixture
+def frozen_clock(monkeypatch):
+    """Freezes the clock _paused_gc() reads; tests advance it through now[0]."""
+    now = [100.0]
+    monkeypatch.setattr(sql_types, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    return now
+
+
 class _RowSourceError(Exception):
     pass
 
@@ -152,8 +161,9 @@ def test_create_rows_gc_pause_is_scoped(restore_gc_state, gc_enabled_on_entry, o
     "gc_enabled_on_entry", [True, False], ids=["gc_enabled", "gc_disabled"]
 )
 def test_create_rows_overlapping_gc_pauses_restore_on_last_exit(
-    restore_gc_state, gc_enabled_on_entry
+    restore_gc_state, frozen_clock, gc_enabled_on_entry
 ):
+    # With the clock frozen, B joins A's pause however late its thread starts.
     if gc_enabled_on_entry:
         gc.enable()
     else:
@@ -194,7 +204,7 @@ def test_create_rows_overlapping_gc_pauses_restore_on_last_exit(
     "gc_enabled_on_entry", [True, False], ids=["gc_enabled", "gc_disabled"]
 )
 def test_create_rows_late_caller_does_not_extend_gc_pause(
-    restore_gc_state, monkeypatch, gc_enabled_on_entry
+    restore_gc_state, monkeypatch, frozen_clock, gc_enabled_on_entry
 ):
     if gc_enabled_on_entry:
         gc.enable()
@@ -202,8 +212,7 @@ def test_create_rows_late_caller_does_not_extend_gc_pause(
         gc.disable()
     # Restores the shared depth on teardown even if an assertion below fails.
     monkeypatch.setattr(sql_types, "_gc_pause_depth", 0)
-    now = [100.0]
-    monkeypatch.setattr(sql_types, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    now = frozen_clock
     limit = sql_types._GC_PAUSE_JOIN_LIMIT_SECONDS
     first, joined, late = (sql_types._paused_gc() for _ in range(3))
 
@@ -225,6 +234,49 @@ def test_create_rows_late_caller_does_not_extend_gc_pause(
     late.__exit__(None, None, None)
     assert gc.isenabled() is gc_enabled_on_entry
     assert sql_types._gc_pause_depth == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork is not available")
+@pytest.mark.filterwarnings(
+    "ignore:This process .* is multi-threaded:DeprecationWarning"
+)
+def test_create_rows_gc_pause_ends_in_child_forked_during_pause(restore_gc_state):
+    gc.enable()
+    paused, release = threading.Event(), threading.Event()
+
+    def hold_pause():
+        with sql_types._paused_gc():
+            paused.set()
+            assert release.wait(timeout=10)
+
+    holder = threading.Thread(target=hold_pause, daemon=True)
+    holder.start()
+    try:
+        assert paused.wait(timeout=10)
+        read_fd, write_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            # Only the forking thread survives, so the holder never exits here.
+            try:
+                os.close(read_fd)
+                after_fork = gc.isenabled()
+                with sql_types._paused_gc():
+                    pass
+                os.write(write_fd, f"{after_fork} {gc.isenabled()}".encode())
+            finally:
+                os._exit(0)
+        os.close(write_fd)
+        with os.fdopen(read_fd, "rb") as child_output:
+            child_gc_enabled = child_output.read()
+        os.waitpid(pid, 0)
+    finally:
+        release.set()
+        holder.join(timeout=10)
+
+    # GC is back on in the child right after fork, and after a later pause there.
+    assert child_gc_enabled == b"True True"
+    assert not holder.is_alive()
+    assert gc.isenabled()
 
 
 DESCRIPTION = [
