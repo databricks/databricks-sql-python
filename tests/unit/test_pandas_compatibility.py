@@ -11,6 +11,7 @@ import unittest
 from decimal import Decimal
 from unittest.mock import Mock
 
+import numpy
 import pandas
 import pytest
 
@@ -19,7 +20,8 @@ try:
 except ImportError:
     pa = None
 
-from databricks.sql.result_set import ThriftResultSet
+from databricks.sql.result_set import ThriftResultSet, _PER_COLUMN_CONVERSION_MIN_ROWS
+from databricks.sql.types import Row
 
 
 def _make_result_set(description, disable_pandas=False):
@@ -456,6 +458,134 @@ class TestConvertArrowTablePandasCompat(unittest.TestCase):
         self.assertEqual(rows[0].name, "a")
         self.assertEqual(rows[1].id, 2)
         self.assertEqual(rows[1].name, "b")
+
+
+def _matrix_reference(table):
+    """Cells from the former df.to_numpy(na_value=None, dtype="object") conversion."""
+    dtype_mapping = {
+        pa.int8(): pandas.Int8Dtype(),
+        pa.int16(): pandas.Int16Dtype(),
+        pa.int32(): pandas.Int32Dtype(),
+        pa.int64(): pandas.Int64Dtype(),
+        pa.uint8(): pandas.UInt8Dtype(),
+        pa.uint16(): pandas.UInt16Dtype(),
+        pa.uint32(): pandas.UInt32Dtype(),
+        pa.uint64(): pandas.UInt64Dtype(),
+        pa.bool_(): pandas.BooleanDtype(),
+        pa.float32(): pandas.Float32Dtype(),
+        pa.float64(): pandas.Float64Dtype(),
+        pa.string(): pandas.StringDtype(),
+    }
+    df = table.rename_columns([str(c) for c in range(table.num_columns)]).to_pandas(
+        types_mapper=dtype_mapping.get,
+        date_as_object=True,
+        timestamp_as_object=True,
+    )
+    return df.to_numpy(na_value=None, dtype="object").tolist()
+
+
+@pytest.mark.skipif(pa is None, reason="PyArrow is not installed")
+@pytest.mark.parametrize(
+    "num_rows",
+    # fetchone(), the largest matrix-converted table, the smallest per-column one
+    [1, _PER_COLUMN_CONVERSION_MIN_ROWS - 1, _PER_COLUMN_CONVERSION_MIN_ROWS],
+)
+def test_row_conversion_matches_matrix_reference_for_mixed_types(num_rows):
+    date, ts = datetime.date, datetime.datetime(2024, 1, 1, 12, 30, 45, 123456)
+    day, dec = datetime.timedelta(days=1, microseconds=5), Decimal
+    # name -> (Arrow type, 3 values of the first RecordBatch, 2 of the second)
+    columns = {
+        "i8": (pa.int8(), [1, None, -128], [127, None]),
+        "i16": (pa.int16(), [None, 2, 3], [-1, None]),
+        "i32": (pa.int32(), [1, 2, None], [None, 5]),
+        "i64": (pa.int64(), [2**62, None, -(2**62)], [0, None]),
+        "u8": (pa.uint8(), [255, None, 0], [None, 1]),
+        "u64": (pa.uint64(), [2**64 - 1, None, 0], [1, None]),
+        "f32": (pa.float32(), [1.5, float("nan"), None], [float("inf"), -0.0]),
+        "f64": (pa.float64(), [float("nan"), None, -0.0], [float("-inf"), 2.5]),
+        "b": (pa.bool_(), [True, None, False], [None, True]),
+        "s": (pa.string(), ["a", None, ""], ["héllo ✓", None]),
+        "ls": (pa.large_string(), [None, "", "日本"], ["x", None]),
+        "bin": (pa.binary(), [b"\x00\xff", None, b""], [b"x", None]),
+        "dec": (
+            pa.decimal128(18, 2),
+            [dec("1.20"), None, dec("-0.01")],
+            [None, dec("7")],
+        ),
+        "d32": (
+            pa.date32(),
+            [date(2024, 1, 1), None, date(1970, 1, 1)],
+            [None, date(2026, 5, 19)],
+        ),
+        "d64": (
+            pa.date64(),
+            [None, date(2000, 2, 29), date(2026, 1, 1)],
+            [date(2024, 12, 31), None],
+        ),
+        "ts": (pa.timestamp("us"), [ts, None, ts], [None, ts]),
+        "ts_utc": (pa.timestamp("us", tz="UTC"), [ts, None, ts], [None, ts]),
+        "ts_la": (
+            pa.timestamp("us", tz="America/Los_Angeles"),
+            [None, ts, ts],
+            [ts, None],
+        ),
+        "dur": (pa.duration("us"), [day, None, -day], [None, 0 * day]),
+        "lst": (pa.list_(pa.int64()), [[1, None, 3], None, []], [[4], None]),
+        "st": (
+            pa.struct([("x", pa.int64()), ("y", pa.string())]),
+            [{"x": 1, "y": "a"}, None, {"x": None, "y": None}],
+            [{"x": 3, "y": "c"}, None],
+        ),
+        "mp": (
+            pa.map_(pa.string(), pa.int64()),
+            [[("k", 1)], None, []],
+            [[("a", None)], None],
+        ),
+        "nul": (pa.null(), [None, None, None], [None, None]),
+        "dict": (pa.dictionary(pa.int32(), pa.string()), ["p", None, "q"], ["p", None]),
+    }
+    batches = [
+        pa.RecordBatch.from_arrays(
+            [
+                pa.array((first, second)[b], type=t)
+                for t, first, second in columns.values()
+            ],
+            names=list(columns),
+        )
+        for b in range(2)
+    ]
+    # Repeat the two batches until the table has num_rows rows.
+    table = pa.Table.from_batches(batches * (num_rows // 5 + 1)).slice(0, num_rows)
+    description = [
+        (name, "string", None, None, None, None, None) for name in table.column_names
+    ]
+
+    rows = _make_result_set(description)._convert_arrow_table(table)
+    expected = _matrix_reference(table)
+
+    assert len(rows) == len(expected) == num_rows
+    for row, expected_row in zip(rows, expected):
+        assert type(row) is Row
+        assert len(row) == len(expected_row)
+        for name, actual, legacy in zip(table.column_names, row, expected_row):
+            assert type(actual) is type(legacy), name
+            if isinstance(legacy, numpy.ndarray):
+                assert actual.dtype == legacy.dtype, name
+                assert numpy.array_equal(actual, legacy, equal_nan=True), name
+            else:
+                # repr also distinguishes -0.0 from 0.0 and decimal scale.
+                assert actual == legacy and repr(actual) == repr(legacy), name
+
+
+@pytest.mark.skipif(pa is None, reason="PyArrow is not installed")
+def test_zero_column_table_returns_one_empty_row_per_row():
+    batch = pa.RecordBatch.from_arrays([pa.array([1, 2, 3])], names=["c"]).select([])
+    table = pa.Table.from_batches([batch])
+
+    rows = _make_result_set([])._convert_arrow_table(table)
+
+    assert len(rows) == len(_matrix_reference(table)) == 3
+    assert all(type(row) is Row and row == () for row in rows)
 
 
 if __name__ == "__main__":
