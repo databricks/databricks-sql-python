@@ -340,6 +340,10 @@ def _create_rows(fields: "Row", rows: Iterable[Sequence[Any]]) -> List["Row"]:
     new_row = tuple.__new__
     result: List[Row] = []
     append = result.append
+    # GC enable/disable state is process-wide, not per thread. An overlapping call on
+    # another thread may re-enable GC before this call finishes; that only affects
+    # performance, not the rows built. A gc.disable() made by another thread while this
+    # call is running is undone when this call re-enables GC.
     gc_was_enabled = gc.isenabled()
     try:
         if gc_was_enabled:
