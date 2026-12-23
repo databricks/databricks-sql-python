@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from typing import List, Optional, TYPE_CHECKING, Tuple
 
 import logging
+import numpy
 import pandas
 
 try:
@@ -129,11 +130,29 @@ class ResultSet(ABC):
             timestamp_as_object=True,
         )
 
-        res = df.to_numpy(na_value=None, dtype="object")
-        rows = []
-        for start in range(0, len(res), 1024):
-            rows += _create_rows(ResultRow, res[start : start + 1024].tolist())
-        return rows
+        if len(df.columns) == 0:
+            return _create_rows(ResultRow, [()] * len(df))
+
+        # Convert one column at a time instead of building a rows x columns object
+        # matrix. Each cell matches df.to_numpy(na_value=None, dtype="object").
+        columns = []
+        for _, series in df.items():
+            values = series.to_numpy(dtype="object", na_value=None)
+            # to_numpy(na_value=None) can leave float NaN and NaT in place, so map
+            # every remaining NA to None. Object, integer, boolean and string columns
+            # have no NA left after to_numpy(na_value=None), so they skip this pass.
+            dtype = series.dtype
+            if not (
+                dtype == object
+                or dtype.kind in "iub"
+                or isinstance(dtype, pandas.StringDtype)
+            ):
+                values = numpy.where(pandas.isna(values), None, values)
+            # Keep the object array rather than a list: the garbage collector does
+            # not scan numpy arrays, but it would rescan every item of full-column
+            # lists on each collection triggered while the rows are built.
+            columns.append(values)
+        return _create_rows(ResultRow, zip(*columns))
 
     @property
     def rownumber(self):
