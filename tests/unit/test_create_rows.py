@@ -3,6 +3,8 @@
 import gc
 import math
 import pickle
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -142,6 +144,48 @@ def test_create_rows_gc_pause_is_scoped(restore_gc_state, gc_enabled_on_entry, o
             _create_rows(FIELDS, rows())
 
     assert gc_enabled_while_building == [False, False, False]
+    assert gc.isenabled() is gc_enabled_on_entry
+
+
+@pytest.mark.parametrize(
+    "gc_enabled_on_entry", [True, False], ids=["gc_enabled", "gc_disabled"]
+)
+def test_create_rows_overlapping_gc_pauses_restore_on_last_exit(
+    restore_gc_state, gc_enabled_on_entry
+):
+    if gc_enabled_on_entry:
+        gc.enable()
+    else:
+        gc.disable()
+    a_building, b_building, a_done = (threading.Event() for _ in range(3))
+    gc_enabled_in_b_after_a_done = []
+
+    def rows_a():
+        yield (1, "a", None)
+        a_building.set()
+        assert b_building.wait(timeout=10)
+
+    def rows_b():
+        b_building.set()
+        assert a_done.wait(timeout=10)
+        gc_enabled_in_b_after_a_done.append(gc.isenabled())
+        yield (2, "b", None)
+
+    def build_b():
+        assert a_building.wait(timeout=10)
+        return _create_rows(FIELDS, rows_b())
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        b_rows = pool.submit(build_b)
+        try:
+            # A starts first and finishes while B is still building.
+            assert len(_create_rows(FIELDS, rows_a())) == 1
+            assert not gc.isenabled()
+        finally:
+            a_done.set()
+        assert len(b_rows.result(timeout=10)) == 1
+
+    assert gc_enabled_in_b_after_a_done == [False]
     assert gc.isenabled() is gc_enabled_on_entry
 
 

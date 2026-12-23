@@ -16,10 +16,13 @@
 #
 # Row class was taken from Apache Spark pyspark.
 
+from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union, TypeVar
+from typing import Iterator
 import datetime
 import decimal
 import gc
+import threading
 from ssl import SSLContext, CERT_NONE, CERT_REQUIRED, create_default_context
 
 from databricks.sql.exc import ProgrammingError
@@ -332,26 +335,44 @@ def _create_rows(fields: "Row", rows: Iterable[Sequence[Any]]) -> List["Row"]:
     ``fields`` raises the same ``ValueError`` as ``fields(*values)``.
 
     Every row allocates tracked objects, so cyclic GC would otherwise run repeatedly
-    over the growing result list. It is paused for the loop only if it was enabled,
-    and its entry state is restored on every exit.
+    over the growing result list. It is paused for the loop, and the GC state seen when
+    the pause began is restored on every exit.
     """
     width = len(fields)
     new_row = tuple.__new__
     result: List[Row] = []
     append = result.append
     # gc.disable() is interpreter-wide: it pauses cyclic GC for every thread, so pause
-    # only around this loop and restore the caller's prior GC state on exit.
-    gc_was_enabled = gc.isenabled()
-    if gc_was_enabled:
-        gc.disable()
-    try:
+    # only around this loop. Overlapping pauses from concurrent fetches are
+    # reference-counted, and the outermost exit restores the GC state seen at the
+    # first entry.
+    with _paused_gc():
         for values in rows:
             if len(values) > width:
                 raise _too_many_values_error(fields, tuple(values))
             row = new_row(Row, values)
             row.__dict__["__fields__"] = fields
             append(row)
-    finally:
-        if gc_was_enabled:
-            gc.enable()
     return result
+
+
+_gc_pause_lock = threading.Lock()
+_gc_pause_depth = 0
+_gc_enabled_before_pause = False
+
+
+@contextmanager
+def _paused_gc() -> Iterator[None]:
+    global _gc_pause_depth, _gc_enabled_before_pause
+    with _gc_pause_lock:
+        if _gc_pause_depth == 0:
+            _gc_enabled_before_pause = gc.isenabled()
+            gc.disable()
+        _gc_pause_depth += 1
+    try:
+        yield
+    finally:
+        with _gc_pause_lock:
+            _gc_pause_depth -= 1
+            if _gc_pause_depth == 0 and _gc_enabled_before_pause:
+                gc.enable()
