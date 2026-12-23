@@ -339,6 +339,8 @@ def _create_rows(fields: "Row", rows: Iterable[Sequence[Any]]) -> List["Row"]:
     new_row = tuple.__new__
     result: List[Row] = []
     append = result.append
+    # gc.disable() is interpreter-wide: it pauses cyclic GC for every thread, so pause
+    # only around this loop and restore the caller's prior GC state on exit.
     gc_was_enabled = gc.isenabled()
     if gc_was_enabled:
         gc.disable()
