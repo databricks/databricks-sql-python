@@ -19,6 +19,7 @@
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union, TypeVar
 import datetime
 import decimal
+import gc
 from ssl import SSLContext, CERT_NONE, CERT_REQUIRED, create_default_context
 
 from databricks.sql.exc import ProgrammingError
@@ -329,15 +330,26 @@ def _create_rows(fields: "Row", rows: Iterable[Sequence[Any]]) -> List["Row"]:
     so this builds the same object directly: the values as a ``Row`` tuple, with
     ``__fields__`` stored where ``Row.__setattr__`` stores it. A row with more values than
     ``fields`` raises the same ``ValueError`` as ``fields(*values)``.
+
+    Every row allocates tracked objects, so cyclic GC would otherwise run repeatedly
+    over the growing result list. It is paused for the loop only if it was enabled,
+    and its entry state is restored on every exit.
     """
     width = len(fields)
     new_row = tuple.__new__
     result: List[Row] = []
     append = result.append
-    for values in rows:
-        if len(values) > width:
-            raise _too_many_values_error(fields, tuple(values))
-        row = new_row(Row, values)
-        row.__dict__["__fields__"] = fields
-        append(row)
+    gc_was_enabled = gc.isenabled()
+    if gc_was_enabled:
+        gc.disable()
+    try:
+        for values in rows:
+            if len(values) > width:
+                raise _too_many_values_error(fields, tuple(values))
+            row = new_row(Row, values)
+            row.__dict__["__fields__"] = fields
+            append(row)
+    finally:
+        if gc_was_enabled:
+            gc.enable()
     return result

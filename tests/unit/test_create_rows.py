@@ -1,10 +1,14 @@
 """Tests for _create_rows and the result conversions that build rows with it."""
 
+import gc
+import math
 import pickle
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
 import numpy
+import pandas
 import pytest
 
 try:
@@ -95,6 +99,52 @@ def test_create_rows_keeps_rows_read_only():
         row.id = 2
 
 
+@pytest.fixture
+def restore_gc_state():
+    was_enabled = gc.isenabled()
+    yield
+    if was_enabled:
+        gc.enable()
+    else:
+        gc.disable()
+
+
+class _RowSourceError(Exception):
+    pass
+
+
+@pytest.mark.parametrize("outcome", ["ok", "too_many_values", "iterable_raises"])
+@pytest.mark.parametrize(
+    "gc_enabled_on_entry", [True, False], ids=["gc_enabled", "gc_disabled"]
+)
+def test_create_rows_gc_pause_is_scoped(restore_gc_state, gc_enabled_on_entry, outcome):
+    if gc_enabled_on_entry:
+        gc.enable()
+    else:
+        gc.disable()
+    gc_enabled_while_building = []
+
+    def rows():
+        for values in [(1, "a", None), (2, "b", None)]:
+            gc_enabled_while_building.append(gc.isenabled())
+            yield values
+        gc_enabled_while_building.append(gc.isenabled())
+        if outcome == "too_many_values":
+            yield (3, "c", None, "extra")
+        elif outcome == "iterable_raises":
+            raise _RowSourceError()
+
+    if outcome == "ok":
+        assert len(_create_rows(FIELDS, rows())) == 2
+    else:
+        error = ValueError if outcome == "too_many_values" else _RowSourceError
+        with pytest.raises(error):
+            _create_rows(FIELDS, rows())
+
+    assert gc_enabled_while_building == [False, False, False]
+    assert gc.isenabled() is gc_enabled_on_entry
+
+
 DESCRIPTION = [
     ("id", "bigint", None, None, None, None, None),
     ("name", "string", None, None, None, None, None),
@@ -127,23 +177,167 @@ def test_convert_arrow_table_builds_rows(disable_pandas):
     _assert_rows_for_description(ResultSet._convert_arrow_table(result_set, table))
 
 
+def _pandas_result_set(description):
+    return SimpleNamespace(
+        description=description, connection=SimpleNamespace(disable_pandas=False)
+    )
+
+
+def _reference_values(table):
+    """Row values as _convert_arrow_table produced them before it rebuilt by column."""
+    dtype_mapping = {
+        pa.int8(): pandas.Int8Dtype(),
+        pa.int16(): pandas.Int16Dtype(),
+        pa.int32(): pandas.Int32Dtype(),
+        pa.int64(): pandas.Int64Dtype(),
+        pa.uint8(): pandas.UInt8Dtype(),
+        pa.uint16(): pandas.UInt16Dtype(),
+        pa.uint32(): pandas.UInt32Dtype(),
+        pa.uint64(): pandas.UInt64Dtype(),
+        pa.bool_(): pandas.BooleanDtype(),
+        pa.float32(): pandas.Float32Dtype(),
+        pa.float64(): pandas.Float64Dtype(),
+        pa.string(): pandas.StringDtype(),
+    }
+    df = table.rename_columns([str(c) for c in range(table.num_columns)]).to_pandas(
+        types_mapper=dtype_mapping.get, date_as_object=True, timestamp_as_object=True
+    )
+    return df.to_numpy(na_value=None, dtype="object").tolist()
+
+
+def _mixed_table(num_rows):
+    def cycle(values):
+        return [values[i % len(values)] for i in range(num_rows)]
+
+    floats = [None, float("nan"), float("inf"), float("-inf"), 1.5, -0.0]
+    point = pa.struct([("x", pa.int64()), ("y", pa.string())])
+    columns = [
+        ("i8", pa.array(cycle([None, -128, 0, 127]), pa.int8())),
+        ("i16", pa.array(cycle([None, -32768, 32767]), pa.int16())),
+        ("i32", pa.array(cycle([None, -(2**31), 2**31 - 1]), pa.int32())),
+        ("i64", pa.array(cycle([None, -(2**63), 2**63 - 1, 7]), pa.int64())),
+        ("u8", pa.array(cycle([None, 0, 255]), pa.uint8())),
+        ("u16", pa.array(cycle([None, 0, 65535]), pa.uint16())),
+        ("u32", pa.array(cycle([None, 0, 2**32 - 1]), pa.uint32())),
+        ("u64", pa.array(cycle([None, 0, 2**64 - 1]), pa.uint64())),
+        ("f32", pa.array(cycle(floats), pa.float32())),
+        ("f64", pa.array(cycle(floats), pa.float64())),
+        ("flag", pa.array(cycle([None, True, False]), pa.bool_())),
+        ("s", pa.array(cycle([None, "", "a", "\u00e9\U0001f600"]), pa.string())),
+        ("ls", pa.array(cycle([None, "large"]), pa.large_string())),
+        ("b", pa.array(cycle([None, b"", b"\x00\xff"]), pa.binary())),
+        (
+            "dec",
+            pa.array(
+                cycle([None, Decimal("1.10"), Decimal("-999.99"), Decimal("0.00")]),
+                pa.decimal128(5, 2),
+            ),
+        ),
+        (
+            "d32",
+            pa.array(
+                cycle([None, date(1, 1, 1), date(1970, 1, 1), date(9999, 12, 31)]),
+                pa.date32(),
+            ),
+        ),
+        ("d64", pa.array(cycle([None, date(2020, 2, 29)]), pa.date64())),
+        (
+            "ts",
+            pa.array(
+                cycle([None, datetime(1, 1, 1), datetime(2020, 1, 1, 12, 30, 0, 9)]),
+                pa.timestamp("us"),
+            ),
+        ),
+        (
+            "ts_utc",
+            pa.array(
+                cycle([None, datetime(2020, 1, 1, tzinfo=timezone.utc)]),
+                pa.timestamp("us", tz="UTC"),
+            ),
+        ),
+        ("l", pa.array(cycle([None, [], [1, 2]]), pa.list_(pa.int64()))),
+        (
+            "st",
+            pa.array(cycle([None, {"x": 1, "y": "a"}, {"x": None, "y": None}]), point),
+        ),
+        (
+            "m",
+            pa.array(cycle([None, [], [("k", 1)]]), pa.map_(pa.string(), pa.int64())),
+        ),
+        ("nul", pa.nulls(num_rows)),
+        # Duplicate names, with a distinct value per row to catch misaligned rows.
+        ("i64", pa.array(range(num_rows), pa.int64())),
+        ("s", pa.array([f"row-{i}" for i in range(num_rows)], pa.string())),
+    ]
+    return pa.Table.from_arrays(
+        [array for _, array in columns], names=[name for name, _ in columns]
+    )
+
+
+def _assert_same_value(got, want):
+    assert type(got) is type(want)
+    if isinstance(want, numpy.ndarray):
+        assert got.dtype == want.dtype
+        assert numpy.array_equal(got, want)
+    elif isinstance(want, dict):
+        assert list(got) == list(want)
+        for key in want:
+            _assert_same_value(got[key], want[key])
+    elif isinstance(want, (list, tuple)):
+        assert len(got) == len(want)
+        for got_item, want_item in zip(got, want):
+            _assert_same_value(got_item, want_item)
+    elif isinstance(want, float) and math.isnan(want):
+        assert math.isnan(got)
+    else:
+        assert got == want
+
+
 @pytest.mark.skipif(pa is None, reason="PyArrow is not installed")
-@pytest.mark.parametrize("num_rows", [1023, 1024, 1025, 2049])
-def test_convert_arrow_table_keeps_every_row_across_chunks(num_rows):
-    ids = [None if i % 5 == 0 else i for i in range(num_rows)]
-    names = [f"name-{i}" for i in range(num_rows)]
-    table = pa.table(
-        {"id": pa.array(ids, pa.int64()), "name": pa.array(names, pa.string())}
-    )
-    result_set = SimpleNamespace(
-        description=DESCRIPTION, connection=SimpleNamespace(disable_pandas=False)
-    )
+@pytest.mark.parametrize("num_rows", [0, 1, 1023, 1024, 1025, 2049])
+def test_convert_arrow_table_matches_reference_rows(num_rows):
+    table = _mixed_table(num_rows)
+    fields = Row(*table.column_names)
+    expected = [fields(*values) for values in _reference_values(table)]
+    description = [(name, None, None, None, None, None, None) for name in fields]
 
-    rows = ResultSet._convert_arrow_table(result_set, table)
+    rows = ResultSet._convert_arrow_table(_pandas_result_set(description), table)
 
-    assert rows == [Row("id", "name")(*values) for values in zip(ids, names)]
+    assert len(rows) == len(expected) == num_rows
+    for got, want in zip(rows, expected):
+        assert type(got) is Row
+        assert got.__fields__ == want.__fields__
+        _assert_same_value(tuple(got), tuple(want))
+    assert len({id(row.__fields__) for row in rows}) == min(num_rows, 1)
+
+
+@pytest.mark.skipif(pa is None, reason="PyArrow is not installed")
+def test_convert_arrow_table_zero_columns_keeps_row_count():
+    table = pa.table({"dropped": [1, 2, 3]}).select([])
+
+    rows = ResultSet._convert_arrow_table(_pandas_result_set([]), table)
+
+    assert [tuple(row) for row in rows] == [(), (), ()]
     assert all(type(row) is Row for row in rows)
-    assert {id(row.__fields__) for row in rows} == {id(rows[0].__fields__)}
+    assert len({id(row.__fields__) for row in rows}) == 1
+
+
+@pytest.mark.skipif(pa is None, reason="PyArrow is not installed")
+def test_convert_arrow_table_rejects_more_columns_than_description():
+    table = pa.table(
+        {
+            "id": pa.array([1, 2], pa.int64()),
+            "name": pa.array(["a", "b"], pa.string()),
+            "extra": pa.array([10, 20], pa.int64()),
+        }
+    )
+    with pytest.raises(ValueError) as expected:
+        Row("id", "name")(*_reference_values(table)[0])
+
+    with pytest.raises(ValueError) as actual:
+        ResultSet._convert_arrow_table(_pandas_result_set(DESCRIPTION), table)
+
+    assert str(actual.value) == str(expected.value)
 
 
 def test_convert_columnar_table_builds_rows():
