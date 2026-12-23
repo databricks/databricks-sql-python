@@ -5,6 +5,7 @@ import gc
 import pickle
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy
 import pytest
@@ -161,24 +162,6 @@ def test_create_rows_restores_gc_after_error(make_rows, error, message):
         assert gc.isenabled() is True
 
 
-class _GcRecorder:
-    """Stands in for the ``gc`` module in ``types``, recording pause/resume calls."""
-
-    def __init__(self):
-        self.calls = []
-
-    def isenabled(self):
-        return gc.isenabled()
-
-    def disable(self):
-        self.calls.append("disable")
-        gc.disable()
-
-    def enable(self):
-        self.calls.append("enable")
-        gc.enable()
-
-
 DESCRIPTION = [
     ("id", "bigint", None, None, None, None, None),
     ("name", "string", None, None, None, None, None),
@@ -222,12 +205,16 @@ def test_convert_arrow_table_keeps_every_row_across_chunks(num_rows, monkeypatch
     result_set = SimpleNamespace(
         description=DESCRIPTION, connection=SimpleNamespace(disable_pandas=False)
     )
-    recorder = _GcRecorder()
+    recorder = mock.Mock(wraps=gc)
     monkeypatch.setattr(types, "gc", recorder)
 
     with _gc_enabled(True):
         rows = ResultSet._convert_arrow_table(result_set, table)
-        assert recorder.calls == ["disable", "enable"]
+        assert recorder.mock_calls == [
+            mock.call.isenabled(),
+            mock.call.disable(),
+            mock.call.enable(),
+        ]
         assert gc.isenabled() is True
 
     assert rows == [Row("id", "name")(*values) for values in zip(ids, names)]

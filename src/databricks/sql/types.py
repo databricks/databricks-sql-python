@@ -341,9 +341,9 @@ def _create_rows(fields: "Row", rows: Iterable[Sequence[Any]]) -> List["Row"]:
     result: List[Row] = []
     append = result.append
     gc_was_enabled = gc.isenabled()
-    if gc_was_enabled:
-        gc.disable()
     try:
+        if gc_was_enabled:
+            gc.disable()
         for values in rows:
             if len(values) > width:
                 raise _too_many_values_error(fields, tuple(values))
