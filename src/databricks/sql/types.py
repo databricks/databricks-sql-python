@@ -16,9 +16,15 @@
 #
 # Row class was taken from Apache Spark pyspark.
 
+from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union, TypeVar
+from typing import Iterator
 import datetime
 import decimal
+import gc
+import os
+import threading
+import time
 from ssl import SSLContext, CERT_NONE, CERT_REQUIRED, create_default_context
 
 from databricks.sql.exc import ProgrammingError
@@ -329,15 +335,88 @@ def _create_rows(fields: "Row", rows: Iterable[Sequence[Any]]) -> List["Row"]:
     so this builds the same object directly: the values as a ``Row`` tuple, with
     ``__fields__`` stored where ``Row.__setattr__`` stores it. A row with more values than
     ``fields`` raises the same ``ValueError`` as ``fields(*values)``.
+
+    Every row allocates tracked objects, so cyclic GC would otherwise run repeatedly
+    over the growing result list. It is paused for the loop with ``_paused_gc()``.
     """
     width = len(fields)
     new_row = tuple.__new__
     result: List[Row] = []
     append = result.append
-    for values in rows:
-        if len(values) > width:
-            raise _too_many_values_error(fields, tuple(values))
-        row = new_row(Row, values)
-        row.__dict__["__fields__"] = fields
-        append(row)
+    # gc.disable() is interpreter-wide: it pauses cyclic GC for every thread, so pause
+    # only around this loop.
+    with _paused_gc():
+        for values in rows:
+            if len(values) > width:
+                raise _too_many_values_error(fields, tuple(values))
+            row = new_row(Row, values)
+            row.__dict__["__fields__"] = fields
+            append(row)
     return result
+
+
+# Callers that arrive once a shared GC pause has lasted this long do not join it.
+_GC_PAUSE_JOIN_LIMIT_SECONDS = 1.0
+
+_gc_pause_lock = threading.Lock()
+_gc_pause_depth = 0
+_gc_enabled_before_pause = False
+_gc_pause_started_at = 0.0
+
+
+@contextmanager
+def _paused_gc() -> Iterator[None]:
+    """Pause cyclic GC, sharing one pause between overlapping callers.
+
+    The first caller saves ``gc.isenabled()`` and disables GC; the last caller of the
+    pause to exit restores the saved state. Callers that arrive after the pause has
+    lasted ``_GC_PAUSE_JOIN_LIMIT_SECONDS`` run without joining it, so fetches that keep
+    overlapping cannot hold GC off indefinitely: the pause ends when the callers already
+    in it exit.
+
+    ``gc.disable()``/``gc.enable()`` calls made by other code while a pause is active
+    are not tracked, and the restore at the end of the pause may override them.
+    """
+    global _gc_pause_depth, _gc_enabled_before_pause, _gc_pause_started_at
+    with _gc_pause_lock:
+        if _gc_pause_depth == 0:
+            _gc_enabled_before_pause = gc.isenabled()
+            _gc_pause_started_at = time.monotonic()
+            gc.disable()
+            joined = True
+        else:
+            elapsed = time.monotonic() - _gc_pause_started_at
+            joined = elapsed < _GC_PAUSE_JOIN_LIMIT_SECONDS
+        if joined:
+            _gc_pause_depth += 1
+    try:
+        yield
+    finally:
+        if joined:
+            with _gc_pause_lock:
+                _gc_pause_depth -= 1
+                if _gc_pause_depth == 0 and _gc_enabled_before_pause:
+                    gc.enable()
+
+
+def _end_gc_pause_in_child() -> None:
+    """End the pause in a forked child, where its callers on other threads never exit.
+
+    Runs with ``_gc_pause_lock`` held since before the fork, so the copied pause state
+    is never mid-update. The copied lock is reinitialized rather than released, as the
+    standard library does for its own module locks in forked children.
+    """
+    global _gc_pause_depth
+    if _gc_pause_depth > 0:
+        _gc_pause_depth = 0
+        if _gc_enabled_before_pause:
+            gc.enable()
+    _gc_pause_lock._at_fork_reinit()  # type: ignore[attr-defined]  # not in typeshed
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_gc_pause_lock.acquire,
+        after_in_parent=_gc_pause_lock.release,
+        after_in_child=_end_gc_pause_in_child,
+    )
