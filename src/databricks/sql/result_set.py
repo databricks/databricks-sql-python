@@ -3,6 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import List, Optional, TYPE_CHECKING, Tuple
 
+import itertools
 import logging
 import pandas
 
@@ -130,10 +131,14 @@ class ResultSet(ABC):
         )
 
         res = df.to_numpy(na_value=None, dtype="object")
-        rows = []
-        for start in range(0, len(res), 1024):
-            rows += _create_rows(ResultRow, res[start : start + 1024].tolist())
-        return rows
+        # One _create_rows call pauses GC once for the whole result; slicing keeps at
+        # most one 1024-row intermediate list alive at a time.
+        return _create_rows(
+            ResultRow,
+            itertools.chain.from_iterable(
+                res[start : start + 1024].tolist() for start in range(0, len(res), 1024)
+            ),
+        )
 
     @property
     def rownumber(self):

@@ -1,5 +1,7 @@
 """Tests for _create_rows and the result conversions that build rows with it."""
 
+import contextlib
+import gc
 import pickle
 from decimal import Decimal
 from types import SimpleNamespace
@@ -12,6 +14,7 @@ try:
 except ImportError:
     pa = None
 
+from databricks.sql import types
 from databricks.sql.backend.sea.result_set import SeaResultSet
 from databricks.sql.result_set import ResultSet, ThriftResultSet
 from databricks.sql.types import Row, _create_rows
@@ -95,6 +98,87 @@ def test_create_rows_keeps_rows_read_only():
         row.id = 2
 
 
+@contextlib.contextmanager
+def _gc_enabled(enabled):
+    """Run the body with cyclic GC set to ``enabled``, then restore the prior state."""
+    was_enabled = gc.isenabled()
+    if enabled:
+        gc.enable()
+    else:
+        gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+
+@pytest.mark.parametrize(
+    "gc_initially_enabled",
+    [True, False],
+    ids=["gc_initially_enabled=True", "gc_initially_enabled=False"],
+)
+def test_create_rows_pauses_and_restores_gc(gc_initially_enabled):
+    values = [(1, "a", Decimal("1.10")), (2, None, None), (3, "c", None)]
+    gc_enabled_per_row = []
+
+    def rows():
+        for row_values in values:
+            gc_enabled_per_row.append(gc.isenabled())
+            yield row_values
+
+    with _gc_enabled(gc_initially_enabled):
+        result = _create_rows(FIELDS, rows())
+        assert gc.isenabled() is gc_initially_enabled
+
+    assert gc_enabled_per_row == [False] * len(values)
+    _assert_same_rows([FIELDS(*row_values) for row_values in values], result)
+
+
+def _rows_then_stream_error():
+    yield (1, "a", None)
+    raise RuntimeError("stream failed")
+
+
+@pytest.mark.parametrize(
+    "make_rows, error, message",
+    [
+        (
+            lambda: [(1, "a", None), (1, "a", None, "extra")],
+            ValueError,
+            "expected 3 values",
+        ),
+        (_rows_then_stream_error, RuntimeError, "stream failed"),
+    ],
+    ids=["too_many_values", "iterator_raises"],
+)
+def test_create_rows_restores_gc_after_error(make_rows, error, message):
+    with _gc_enabled(True):
+        with pytest.raises(error, match=message):
+            _create_rows(FIELDS, make_rows())
+        assert gc.isenabled() is True
+
+
+class _GcRecorder:
+    """Stands in for the ``gc`` module in ``types``, recording pause/resume calls."""
+
+    def __init__(self):
+        self.calls = []
+
+    def isenabled(self):
+        return gc.isenabled()
+
+    def disable(self):
+        self.calls.append("disable")
+        gc.disable()
+
+    def enable(self):
+        self.calls.append("enable")
+        gc.enable()
+
+
 DESCRIPTION = [
     ("id", "bigint", None, None, None, None, None),
     ("name", "string", None, None, None, None, None),
@@ -128,8 +212,8 @@ def test_convert_arrow_table_builds_rows(disable_pandas):
 
 
 @pytest.mark.skipif(pa is None, reason="PyArrow is not installed")
-@pytest.mark.parametrize("num_rows", [1023, 1024, 1025, 2049])
-def test_convert_arrow_table_keeps_every_row_across_chunks(num_rows):
+@pytest.mark.parametrize("num_rows", [0, 1023, 1024, 1025, 2049])
+def test_convert_arrow_table_keeps_every_row_across_chunks(num_rows, monkeypatch):
     ids = [None if i % 5 == 0 else i for i in range(num_rows)]
     names = [f"name-{i}" for i in range(num_rows)]
     table = pa.table(
@@ -138,12 +222,17 @@ def test_convert_arrow_table_keeps_every_row_across_chunks(num_rows):
     result_set = SimpleNamespace(
         description=DESCRIPTION, connection=SimpleNamespace(disable_pandas=False)
     )
+    recorder = _GcRecorder()
+    monkeypatch.setattr(types, "gc", recorder)
 
-    rows = ResultSet._convert_arrow_table(result_set, table)
+    with _gc_enabled(True):
+        rows = ResultSet._convert_arrow_table(result_set, table)
+        assert recorder.calls == ["disable", "enable"]
+        assert gc.isenabled() is True
 
     assert rows == [Row("id", "name")(*values) for values in zip(ids, names)]
     assert all(type(row) is Row for row in rows)
-    assert {id(row.__fields__) for row in rows} == {id(rows[0].__fields__)}
+    assert all(row.__fields__ is rows[0].__fields__ for row in rows)
 
 
 def test_convert_columnar_table_builds_rows():
