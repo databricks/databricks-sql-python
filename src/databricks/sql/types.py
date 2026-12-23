@@ -23,6 +23,7 @@ import datetime
 import decimal
 import gc
 import threading
+import time
 from ssl import SSLContext, CERT_NONE, CERT_REQUIRED, create_default_context
 
 from databricks.sql.exc import ProgrammingError
@@ -335,17 +336,14 @@ def _create_rows(fields: "Row", rows: Iterable[Sequence[Any]]) -> List["Row"]:
     ``fields`` raises the same ``ValueError`` as ``fields(*values)``.
 
     Every row allocates tracked objects, so cyclic GC would otherwise run repeatedly
-    over the growing result list. It is paused for the loop, and the GC state seen when
-    the pause began is restored on every exit.
+    over the growing result list. It is paused for the loop with ``_paused_gc()``.
     """
     width = len(fields)
     new_row = tuple.__new__
     result: List[Row] = []
     append = result.append
     # gc.disable() is interpreter-wide: it pauses cyclic GC for every thread, so pause
-    # only around this loop. Overlapping pauses from concurrent fetches are
-    # reference-counted, and the outermost exit restores the GC state seen at the
-    # first entry.
+    # only around this loop.
     with _paused_gc():
         for values in rows:
             if len(values) > width:
@@ -356,23 +354,45 @@ def _create_rows(fields: "Row", rows: Iterable[Sequence[Any]]) -> List["Row"]:
     return result
 
 
+# Callers that arrive once a shared GC pause has lasted this long do not join it.
+_GC_PAUSE_JOIN_LIMIT_SECONDS = 1.0
+
 _gc_pause_lock = threading.Lock()
 _gc_pause_depth = 0
 _gc_enabled_before_pause = False
+_gc_pause_started_at = 0.0
 
 
 @contextmanager
 def _paused_gc() -> Iterator[None]:
-    global _gc_pause_depth, _gc_enabled_before_pause
+    """Pause cyclic GC, sharing one pause between overlapping callers.
+
+    The first caller saves ``gc.isenabled()`` and disables GC; the last caller of the
+    pause to exit restores the saved state. Callers that arrive after the pause has
+    lasted ``_GC_PAUSE_JOIN_LIMIT_SECONDS`` run without joining it, so fetches that keep
+    overlapping cannot hold GC off indefinitely: the pause ends when the callers already
+    in it exit.
+
+    ``gc.disable()``/``gc.enable()`` calls made by other code while a pause is active
+    are not tracked, and the restore at the end of the pause may override them.
+    """
+    global _gc_pause_depth, _gc_enabled_before_pause, _gc_pause_started_at
     with _gc_pause_lock:
         if _gc_pause_depth == 0:
             _gc_enabled_before_pause = gc.isenabled()
+            _gc_pause_started_at = time.monotonic()
             gc.disable()
-        _gc_pause_depth += 1
+            joined = True
+        else:
+            elapsed = time.monotonic() - _gc_pause_started_at
+            joined = elapsed < _GC_PAUSE_JOIN_LIMIT_SECONDS
+        if joined:
+            _gc_pause_depth += 1
     try:
         yield
     finally:
-        with _gc_pause_lock:
-            _gc_pause_depth -= 1
-            if _gc_pause_depth == 0 and _gc_enabled_before_pause:
-                gc.enable()
+        if joined:
+            with _gc_pause_lock:
+                _gc_pause_depth -= 1
+                if _gc_pause_depth == 0 and _gc_enabled_before_pause:
+                    gc.enable()

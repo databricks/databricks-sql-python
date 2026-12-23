@@ -18,6 +18,7 @@ try:
 except ImportError:
     pa = None
 
+from databricks.sql import types as sql_types
 from databricks.sql.backend.sea.result_set import SeaResultSet
 from databricks.sql.result_set import ResultSet, ThriftResultSet
 from databricks.sql.types import Row, _create_rows
@@ -187,6 +188,43 @@ def test_create_rows_overlapping_gc_pauses_restore_on_last_exit(
 
     assert gc_enabled_in_b_after_a_done == [False]
     assert gc.isenabled() is gc_enabled_on_entry
+
+
+@pytest.mark.parametrize(
+    "gc_enabled_on_entry", [True, False], ids=["gc_enabled", "gc_disabled"]
+)
+def test_create_rows_late_caller_does_not_extend_gc_pause(
+    restore_gc_state, monkeypatch, gc_enabled_on_entry
+):
+    if gc_enabled_on_entry:
+        gc.enable()
+    else:
+        gc.disable()
+    # Restores the shared depth on teardown even if an assertion below fails.
+    monkeypatch.setattr(sql_types, "_gc_pause_depth", 0)
+    now = [100.0]
+    monkeypatch.setattr(sql_types, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    limit = sql_types._GC_PAUSE_JOIN_LIMIT_SECONDS
+    first, joined, late = (sql_types._paused_gc() for _ in range(3))
+
+    first.__enter__()
+    now[0] += 0.5 * limit
+    joined.__enter__()
+    # Past the limit measured from the first entry, but not from the last join.
+    now[0] += 0.75 * limit
+    late.__enter__()
+    assert not gc.isenabled()
+
+    first.__exit__(None, None, None)
+    assert not gc.isenabled()
+    joined.__exit__(None, None, None)
+    # The pause ended while the late caller is still inside.
+    assert gc.isenabled() is gc_enabled_on_entry
+    assert sql_types._gc_pause_depth == 0
+
+    late.__exit__(None, None, None)
+    assert gc.isenabled() is gc_enabled_on_entry
+    assert sql_types._gc_pause_depth == 0
 
 
 DESCRIPTION = [
