@@ -20,7 +20,7 @@ try:
 except ImportError:
     pa = None
 
-from databricks.sql.result_set import ThriftResultSet
+from databricks.sql.result_set import ThriftResultSet, _PER_COLUMN_CONVERSION_MIN_ROWS
 from databricks.sql.types import Row
 
 
@@ -485,7 +485,12 @@ def _matrix_reference(table):
 
 
 @pytest.mark.skipif(pa is None, reason="PyArrow is not installed")
-def test_row_conversion_matches_matrix_reference_for_mixed_types():
+@pytest.mark.parametrize(
+    "num_rows",
+    # fetchone(), the largest matrix-converted table, the smallest per-column one
+    [1, _PER_COLUMN_CONVERSION_MIN_ROWS - 1, _PER_COLUMN_CONVERSION_MIN_ROWS],
+)
+def test_row_conversion_matches_matrix_reference_for_mixed_types(num_rows):
     date, ts = datetime.date, datetime.datetime(2024, 1, 1, 12, 30, 45, 123456)
     day, dec = datetime.timedelta(days=1, microseconds=5), Decimal
     # name -> (Arrow type, 3 values of the first RecordBatch, 2 of the second)
@@ -549,7 +554,8 @@ def test_row_conversion_matches_matrix_reference_for_mixed_types():
         )
         for b in range(2)
     ]
-    table = pa.Table.from_batches(batches)
+    # Repeat the two batches until the table has num_rows rows.
+    table = pa.Table.from_batches(batches * (num_rows // 5 + 1)).slice(0, num_rows)
     description = [
         (name, "string", None, None, None, None, None) for name in table.column_names
     ]
@@ -557,7 +563,7 @@ def test_row_conversion_matches_matrix_reference_for_mixed_types():
     rows = _make_result_set(description)._convert_arrow_table(table)
     expected = _matrix_reference(table)
 
-    assert len(rows) == len(expected) == 5
+    assert len(rows) == len(expected) == num_rows
     for row, expected_row in zip(rows, expected):
         assert type(row) is Row
         assert len(row) == len(expected_row)

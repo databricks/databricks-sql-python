@@ -28,6 +28,12 @@ from databricks.sql.telemetry.models.event import StatementType
 
 logger = logging.getLogger(__name__)
 
+# _convert_arrow_table converts tables with fewer rows than this as one rows x
+# columns matrix. The per-column conversion has a fixed cost per column that only
+# pays off on larger tables, and fetchone() and row iteration convert one row at
+# a time.
+_PER_COLUMN_CONVERSION_MIN_ROWS = 4096
+
 
 class ResultSet(ABC):
     """
@@ -132,6 +138,10 @@ class ResultSet(ABC):
 
         if len(df.columns) == 0:
             return _create_rows(ResultRow, [()] * len(df))
+
+        if len(df) < _PER_COLUMN_CONVERSION_MIN_ROWS:
+            res = df.to_numpy(na_value=None, dtype="object")
+            return _create_rows(ResultRow, res.tolist())
 
         # Convert one column at a time instead of building a rows x columns object
         # matrix. Each cell matches df.to_numpy(na_value=None, dtype="object").
