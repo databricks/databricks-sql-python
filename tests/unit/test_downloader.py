@@ -223,7 +223,13 @@ def _response(body, status=200, **kwargs):
 
 
 def _http_client(*responses, attempts=3, duration=None):
-    """A real UnifiedHttpClient whose connection pool returns (or raises) the given responses in order."""
+    """
+    A real UnifiedHttpClient whose connection pool returns (or raises) the given responses in order.
+
+    As urllib3 does, the pool retries a retryable status with the retry policy of the request, or
+    its own, and returns each response with the policy left after the retries before it.
+    pool.responses holds the responses not sent yet.
+    """
     http_client = UnifiedHttpClient(
         ClientContext(
             hostname="https://example.test",
@@ -232,7 +238,22 @@ def _http_client(*responses, attempts=3, duration=None):
         )
     )
     pool = Mock()
-    pool.request.side_effect = list(responses)
+    pool.responses = list(responses)
+
+    def request(method, url, retries=None, **kwargs):
+        if retries is None:
+            retries = http_client._retry_policy
+        while True:
+            response = pool.responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            if not retries.is_retry(method, response.status):
+                response.retries = retries
+                return response
+            retries = retries.increment(method, url, response=response)
+            retries.sleep(response)
+
+    pool.request.side_effect = request
     http_client._get_pool_manager_for_url = Mock(return_value=pool)
     return http_client, pool
 
@@ -438,40 +459,63 @@ def test_mid_body_failure_resumes_without_duplicates():
 
 @requires_pyarrow
 @pytest.mark.parametrize(
-    "duration, expected_backoffs",
-    [(None, [2.0, 4.0]), (3.0, [2.0])],
+    "attempts, duration, expected_waits, error",
+    [
+        (3, None, [10.0, 4.0, 10.0], "Max retries exceeded.*Connection broken"),
+        (10, 20.0, [10.0, 4.0], "max retry duration of 20.0 seconds"),
+    ],
     ids=["attempts_budget", "duration_budget"],
 )
-def test_mid_body_failure_stops_after_retry_budget(duration, expected_backoffs):
+def test_retry_budget_shared_by_status_and_body_failures(
+    attempts, duration, expected_waits, error
+):
     """
-    When every attempt fails mid-body, retries stop at retry_stop_after_attempts_count GETs, or
-    earlier once the next backoff would exceed retry_stop_after_attempts_duration, and a
-    RequestError is raised after the batches published before the first failure.
+    When retryable statuses alternate with failures mid-body, retries stop after
+    retry_stop_after_attempts_count of them in all, or once the next wait would pass
+    retry_stop_after_attempts_duration since the first request, with the HTTP client's
+    retry-exhausted error raised after the batches published before the first body failure.
+    Prevents each re-sent request from starting a new retry count and duration, which lets a
+    download retry and wait past the configured bounds.
     """
     batches = _record_batches(3, 4, 5)
     data, batch_ends = _arrow_stream(batches)
-    attempts = 3
-    http_client, pool = _http_client(
-        *[
+    responses = []
+    for _ in range(4):
+        responses.append(_response(b"", status=503))
+        responses.append(
             _response(
                 _Body(data, stop_at=batch_ends[1], error=ConnectionResetError("reset"))
             )
-            for _ in range(attempts)
-        ],
-        attempts=attempts,
-        duration=duration,
-    )
+        )
+    http_client, pool = _http_client(*responses, attempts=attempts, duration=duration)
     handler = _handler(http_client, row_count=12)
+    now = [time.time()]
+    waits = []
 
-    with patch("time.sleep") as backoff:
-        with pytest.raises(RequestError, match="Connection broken"):
+    def wait(seconds):
+        waits.append(seconds)
+        now[0] += seconds
+
+    # Both clocks follow the waits, so no duration check passes because time stood still
+    with patch("time.time", side_effect=lambda: now[0]), patch(
+        "time.monotonic", side_effect=lambda: now[0]
+    ), patch("time.sleep", side_effect=wait):
+        with pytest.raises(RequestError) as raised:
             handler.run()
 
-    assert pool.request.call_count == len(expected_backoffs) + 1
-    assert [c.args[0] for c in backoff.call_args_list] == expected_backoffs
+    # Each failed request but the last is followed by a wait: 503 waits are at least
+    # retry_delay_max, body failures wait the exponential backoff of the retries before them
+    assert waits == expected_waits
+    requests = len(responses) - len(pool.responses)
+    assert requests == len(waits) + 1
+    if duration is None:
+        assert requests == 1 + attempts
+    else:
+        assert sum(waits) <= duration
+    raised.match(error)
     assert handler.file.batches.next_batch().equals(batches[0])
     assert handler.file.batches.next_batch().equals(batches[1])
-    with pytest.raises(RequestError, match="Connection broken"):
+    with pytest.raises(RequestError, match=error):
         handler.file.batches.next_batch()
 
 

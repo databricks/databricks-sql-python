@@ -58,9 +58,9 @@ def next_downloaded_files(*files):
     )
 
 
-def streaming_queue(response, row_count, lz4_compressed=False, attempts=3):
-    """A queue over one result file that its download worker streams from the response."""
-    http_client, _ = _http_client(response, attempts=attempts)
+def streaming_queue(*responses, row_count, lz4_compressed=False, attempts=3):
+    """A queue over one result file that its download worker streams from the responses."""
+    http_client, _ = _http_client(*responses, attempts=attempts)
     link = TSparkArrowResultLink(
         fileLink="https://storage.example.test/file?sig=1",
         expiryTime=int(time.time()) + 3600,
@@ -368,27 +368,32 @@ class CloudFetchQueueSuite(unittest.TestCase):
         data, batch_ends = _arrow_stream(batches)
         gate = threading.Event()
         queue = streaming_queue(
-            _response(
-                _Body(
-                    data,
-                    stop_at=batch_ends[0],
-                    gate=gate,
-                    error=ConnectionResetError("reset"),
+            *[
+                _response(
+                    _Body(
+                        data,
+                        stop_at=batch_ends[0],
+                        gate=gate,
+                        error=ConnectionResetError("reset"),
+                    )
                 )
-            ),
+                # The first attempt and its one retry
+                for _ in range(2)
+            ],
             row_count=12,
             attempts=1,
         )
         downloaded_file = queue._current_file
-        try:
-            assert ids(queue.next_n_rows(1)) == [0]
-            queue.close()
-        finally:
-            gate.set()
+        with patch("time.sleep"):
+            try:
+                assert ids(queue.next_n_rows(1)) == [0]
+                queue.close()
+            finally:
+                gate.set()
 
-        # Wait for the download to fail on the file itself; it was gated until close() returned
-        with pytest.raises(RequestError, match="Connection broken"):
-            _read_all(downloaded_file)
+            # Wait for the download to fail on the file itself; it was gated until close() returned
+            with pytest.raises(RequestError, match="Connection broken"):
+                _read_all(downloaded_file)
         assert ids(queue.next_n_rows(10)) == [1, 2]
 
     def test_corrupt_tail_after_last_batch_raises(self):

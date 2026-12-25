@@ -16,7 +16,7 @@ except ImportError:
     pyarrow = None
 
 from databricks.sql.common.http import HttpMethod
-from databricks.sql.exc import Error, RequestError
+from databricks.sql.exc import Error
 from databricks.sql.types import SSLOptions
 from databricks.sql.telemetry.latency_logger import log_latency
 from databricks.sql.telemetry.models.event import StatementType
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     # cloud-fetch code path used by the SEA and kernel backends. See the
     # ``test_lazy_thrift_import`` regression test.
     from databricks.sql.thrift_api.TCLIService.ttypes import TSparkArrowResultLink
+    from urllib3.util.retry import Retry
 
 logger = logging.getLogger(__name__)
 
@@ -174,8 +175,6 @@ class ResultSetDownloadHandler:
         self.file = DownloadedFile(_BatchChannel(), link.startRowOffset, link.rowCount)
         # Batches already published to self.file; a retried download skips them
         self._batches_published = 0
-        # Body of the latest download attempt, set once its response headers are received
-        self._body: Optional[_CountingReader] = None
 
     @log_latency(StatementType.QUERY)
     def run(self) -> DownloadedFile:
@@ -211,46 +210,24 @@ class ResultSetDownloadHandler:
 
     def _download(self):
         """Download the file, retrying failures while reading its body."""
-        start_time = time.monotonic()
-        attempt = 1
+        # Retry policy of the next attempt, or None for the HTTP client's own
+        retries = None
         while True:
             # Check if link is already expired or is expiring
             ResultSetDownloadHandler._validate_link(
                 self.link, self.settings.link_expiry_buffer_secs
             )
-            self._body = None
-            try:
-                self._stream_file()
+            retries = self._stream_file(retries)
+            if retries is None:
                 return
-            except RequestError:
-                # The HTTP client retries failures until the response headers arrive. A failure
-                # while reading the body is retried here, as the HTTP client did when it read
-                # the whole body itself.
-                config = self._http_client.config
-                if (
-                    self._body is None
-                    or self._body.error is None
-                    or attempt >= config.retry_stop_after_attempts_count
-                ):
-                    raise
-                delay = min(2**attempt * config.retry_delay_min, config.retry_delay_max)
-                # Stop when the wait would pass the duration budget, as the retry policy does
-                if (
-                    time.monotonic() - start_time + delay
-                    > config.retry_stop_after_attempts_duration
-                ):
-                    raise
-                logger.info(
-                    "ResultSetDownloadHandler: chunk id %s body read failed on attempt %s, retrying: %s",
-                    self.chunk_id,
-                    attempt,
-                    self._body.error,
-                )
-                time.sleep(delay)
-                attempt += 1
 
-    def _stream_file(self):
-        """Download the file once, publishing the batches not published by an earlier attempt."""
+    def _stream_file(self, retries: Optional[Retry]) -> Optional[Retry]:
+        """
+        Download the file once, publishing the batches not published by an earlier attempt.
+
+        Returns None once the file is downloaded, or the retry policy to download it again with
+        after a failure while reading its body.
+        """
 
         start_time = time.time()
         decode_error = None
@@ -263,10 +240,11 @@ class ResultSetDownloadHandler:
             preload_content=False,
             # A body cut short raises, so it is retried rather than decoded as a corrupt file
             enforce_content_length=True,
+            retries=retries,
         ) as response:
             if response.status >= 400:
                 raise Exception(f"HTTP {response.status}: {response.data.decode()}")
-            body = self._body = _CountingReader(response)
+            body = _CountingReader(response)
             arrow_file = body
             if self.settings.is_lz4_compressed:
                 # Small reads until the first rows are decoded, so they are not held back
@@ -287,10 +265,24 @@ class ResultSetDownloadHandler:
                 arrow_file.read()
                 body.read()
             except Exception as e:
-                if body.error is not None:
-                    # Network failure, raised to the HTTP client which reports it as a RequestError
-                    raise body.error
-                decode_error = e
+                if body.error is None:
+                    decode_error = e
+                else:
+                    # The HTTP client retries failures until the response headers arrive. A network
+                    # failure while reading the body is retried as the HTTP client did when it read
+                    # the whole body itself: charged to the retry policy the response was received
+                    # with, so failures before and while reading the body share one attempt count
+                    # and duration. Once those are used up this raises, reported as a RequestError.
+                    retries = response.retries.increment(
+                        HttpMethod.GET.value, self.link.fileLink, error=body.error
+                    )
+                    retries.sleep()
+                    logger.info(
+                        "ResultSetDownloadHandler: chunk id %s body read failed, retrying: %s",
+                        self.chunk_id,
+                        body.error,
+                    )
+                    return retries
             else:
                 response.release_conn()
 
@@ -315,6 +307,7 @@ class ResultSetDownloadHandler:
                 arrow_file.bytes_read,
                 self.link.bytesNum,
             )
+        return None
 
     def _log_download_metrics(
         self, url: str, bytes_downloaded: int, duration_seconds: float
