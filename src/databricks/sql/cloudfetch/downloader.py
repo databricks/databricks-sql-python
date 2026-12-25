@@ -15,6 +15,7 @@ try:
 except ImportError:
     pyarrow = None
 
+from databricks.sql import RedactUrlQueryParamsFilter
 from databricks.sql.common.http import HttpMethod
 from databricks.sql.exc import Error
 from databricks.sql.types import SSLOptions
@@ -281,9 +282,11 @@ class ResultSetDownloadHandler:
                     )
                     retries.sleep()
                     logger.info(
-                        "ResultSetDownloadHandler: chunk id %s body read failed, retrying: %s",
+                        "ResultSetDownloadHandler: chunk id %s body read failed, retrying: %s: %s",
                         self.chunk_id,
-                        body.error,
+                        type(body.error).__name__,
+                        # The error message may contain the signed link
+                        RedactUrlQueryParamsFilter().redact(body.error),
                     )
                     return retries
             else:

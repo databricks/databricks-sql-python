@@ -429,18 +429,19 @@ def test_error_parity(failure):
 
 
 @requires_pyarrow
-def test_mid_body_failure_resumes_without_duplicates():
+def test_mid_body_failure_resumes_without_duplicates(caplog):
     """
-    A connection reset after batch 2 is retried and every row is published once, in order.
-    Prevents losing the body-read retry the HTTP client gave preloaded bodies, and repeating or
-    skipping rows when the retry re-reads the file.
+    A connection reset after batch 2 is retried and every row is published once, in order, and
+    the retry is logged without the signed link in the error message. Prevents losing the
+    body-read retry the HTTP client gave preloaded bodies, repeating or skipping rows when the
+    retry re-reads the file, and leaking the link's signature into the logs.
     """
+    caplog.set_level(logging.INFO, logger=downloader.logger.name)
     batches = _record_batches(3, 4, 5)
     data, batch_ends = _arrow_stream(batches)
+    reset = ConnectionResetError("reset: https://storage.example.test/file?sig=s3cr3t")
     http_client, pool = _http_client(
-        _response(
-            _Body(data, stop_at=batch_ends[1], error=ConnectionResetError("reset"))
-        ),
+        _response(_Body(data, stop_at=batch_ends[1], error=reset)),
         _response(data),
     )
     handler = _handler(http_client, row_count=12)
@@ -449,6 +450,11 @@ def test_mid_body_failure_resumes_without_duplicates():
         handler.run()
 
     _assert_batches_equal(_read_all(handler.file), batches)
+    [retry_log] = [
+        r.getMessage() for r in caplog.records if "body read failed" in r.getMessage()
+    ]
+    assert "ProtocolError" in retry_log and "sig=<REDACTED>" in retry_log
+    assert "s3cr3t" not in caplog.text
     assert pool.request.call_count == 2
     # A body cut short must raise on urllib3 1.26 too, where enforce_content_length is off by default
     assert all(
