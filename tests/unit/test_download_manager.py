@@ -1,3 +1,4 @@
+import threading
 import unittest
 from unittest.mock import patch, MagicMock, Mock
 
@@ -76,3 +77,47 @@ class DownloadManagerTests(unittest.TestCase):
         assert mock_submit.call_count == max_download_threads
         assert len(manager._pending_links) == len(links) - max_download_threads
         assert len(manager._download_tasks) == max_download_threads
+
+    def test_returns_file_without_waiting(self):
+        """
+        Each file is returned while its download is still running, in link order, with the
+        max_download_threads window refilled once per returned file. Prevents scheduling and
+        prefetch regressions now that the caller no longer waits for a finished download.
+        """
+        downloads_released = threading.Event()
+
+        def run(handler):
+            assert downloads_released.wait(timeout=10), "downloads were never released"
+            handler.file.batches.finish()
+            return handler.file
+
+        links = self.create_result_links(num_files=5)
+        manager = self.create_download_manager(links, max_download_threads=2)
+        with patch.object(
+            download_manager.ResultSetDownloadHandler,
+            "run",
+            autospec=True,
+            side_effect=run,
+        ):
+            try:
+                first = manager.get_next_downloaded_file(0)
+                assert first.start_row_offset == 0
+                assert len(manager._download_tasks) == 1
+                assert len(manager._pending_links) == 3
+
+                second = manager.get_next_downloaded_file(8000)
+                assert second.start_row_offset == 8000
+                assert [h.link.startRowOffset for h in manager._download_tasks] == [
+                    16000
+                ]
+                assert len(manager._pending_links) == 2
+            finally:
+                downloads_released.set()
+
+            # The returned files are the ones the download workers finish
+            assert first.batches.next_batch() is None
+            assert second.batches.next_batch() is None
+
+            manager._shutdown_manager()
+            assert manager._pending_links == []
+            assert manager.get_next_downloaded_file(16000) is None
