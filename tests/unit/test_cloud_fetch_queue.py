@@ -354,8 +354,9 @@ class CloudFetchQueueSuite(unittest.TestCase):
             assert ids(queue.next_n_rows(3)) == [0, 1, 2]
             assert next_batch.call_count == 1
 
+            # The last rows of the file, so it is read to its end
             assert ids(queue.next_n_rows(4)) == [3, 4, 5, 6]
-            assert next_batch.call_count == 2
+            assert next_batch.call_count == 3
 
     def test_extraneous_rows_trimmed_mid_batch(self):
         """
@@ -418,17 +419,27 @@ class CloudFetchQueueSuite(unittest.TestCase):
     def test_corrupt_tail_after_last_batch_raises(self):
         """
         Corrupt bytes after the last batch of a file raise from the fetch that reads its last
-        rows, as the whole-file read did. Prevents them from passing silently: every row of the
-        file has been read by then, so its batches are not otherwise read to the end.
+        rows, as the whole-file read did, including a fetch of exactly the file's rows.
+        Prevents them from passing silently: every row of the file has been read by then, so
+        its batches are not otherwise read to the end, and the caller may close without
+        fetching again.
         """
         data, _ = _arrow_stream(_record_batches(3, 4, 5))
         # The end-of-stream marker that follows the last batch, overwritten
         body = lz4.frame.compress(data[:-8] + b"\x01\x02\x03\x04\x05\x06\x07\x08")
-        queue = streaming_queue(_response(body), row_count=12, lz4_compressed=True)
-
-        with pytest.raises(RuntimeError) as raised:
-            queue.remaining_rows()
-        assert raised.value.args[0] == "Failure to convert arrow based file to arrow table"
+        fetches = {
+            "all rows": lambda queue: queue.remaining_rows(),
+            "exactly the file's rows": lambda queue: queue.next_n_rows(12),
+        }
+        for name, fetch in fetches.items():
+            with self.subTest(name):
+                queue = streaming_queue(_response(body), row_count=12, lz4_compressed=True)
+                with pytest.raises(RuntimeError) as raised:
+                    fetch(queue)
+                assert (
+                    raised.value.args[0]
+                    == "Failure to convert arrow based file to arrow table"
+                )
 
     @patch("databricks.sql.utils.ThriftCloudFetchQueue._create_next_table")
     def test_next_n_rows_0_rows(self, mock_create_next_table):

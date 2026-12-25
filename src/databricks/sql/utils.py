@@ -352,6 +352,16 @@ class CloudFetchQueue(ResultSetQueue, ABC):
             self.table_row_index += table_slice.num_rows
             num_rows -= table_slice.num_rows
 
+        # Once the last row of the file is read, read the file to its end, so a failure after
+        # its last batch is raised even if no more rows are fetched
+        if (
+            self.table
+            and self.table_row_index == self.table.num_rows
+            and self._current_file is not None
+            and self._current_file_rows_read == self._current_file.row_count
+        ):
+            self._next_batch_table()
+
         logger.debug("CloudFetchQueue: collected {} next rows".format(results.num_rows))
         return concat_table_chunks(partial_result_chunks)
 
