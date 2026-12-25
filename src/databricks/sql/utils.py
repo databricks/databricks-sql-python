@@ -15,6 +15,7 @@ from typing import (
 from dateutil import parser
 import datetime
 import decimal
+import math
 from abc import ABC, abstractmethod
 from collections import OrderedDict, namedtuple
 from collections.abc import Mapping, Set as AbstractSet
@@ -847,6 +848,12 @@ class ParamEscaper:
         return self.escape_item(item)
 
     def escape_number(self, item):
+        if isinstance(item, float) and not math.isfinite(item):
+            # Bare nan / inf are parsed as column names
+            name = (
+                "NaN" if math.isnan(item) else ("Infinity" if item > 0 else "-Infinity")
+            )
+            return "CAST('{}' AS DOUBLE)".format(name)
         return item
 
     def escape_string(self, item):
