@@ -580,3 +580,63 @@ def test_compressed_body_small_reads_until_first_rows():
     after_first_rows = [size for size, published in reads if published >= 2]
     assert before_first_rows and all(0 < size <= 8 * 1024 for size in before_first_rows)
     assert max(after_first_rows) > 8 * 1024
+
+
+@requires_pyarrow
+@pytest.mark.parametrize(
+    "seconds_per_byte, publish_seconds, slow",
+    [(1e-4, 0.0, True), (1e-8, 100.0, False)],
+    ids=["slow_network", "slow_decode"],
+)
+def test_download_speed_excludes_decode_time(
+    seconds_per_byte, publish_seconds, slow, caplog
+):
+    """
+    The logged download speed, and the warning when it is below the threshold, count the time
+    until the response and the time spent reading its body, not the time spent decoding and
+    publishing batches between those reads. Prevents a slow decode from being logged as a slow
+    download, which the rows returned do not show.
+    """
+    caplog.set_level(logging.INFO, logger=downloader.logger.name)
+    data, _ = _arrow_stream(_record_batches(3, 4, 5))
+    response_seconds = 0.001
+    now = [0.0]
+
+    class TimedBody(io.BytesIO):
+        def read(self, size=-1):
+            chunk = super().read(size)
+            now[0] += len(chunk) * seconds_per_byte
+            return chunk
+
+    http_client, pool = _http_client(_response(TimedBody(data)))
+    send = pool.request.side_effect
+
+    def request(*args, **kwargs):
+        now[0] += response_seconds
+        return send(*args, **kwargs)
+
+    pool.request.side_effect = request
+    handler = _handler(http_client, row_count=12)
+    publish = handler.file.batches.put
+
+    def slow_publish(batch):
+        now[0] += publish_seconds
+        publish(batch)
+
+    with patch("time.perf_counter", side_effect=lambda: now[0]), patch.object(
+        handler.file.batches, "put", side_effect=slow_publish
+    ):
+        handler.run()
+
+    [completed] = [
+        r
+        for r in caplog.records
+        if r.getMessage().startswith("CloudFetch download completed")
+    ]
+    _, logged_bytes, logged_seconds, _ = completed.args
+    assert logged_bytes == len(data)
+    assert logged_seconds == pytest.approx(
+        response_seconds + len(data) * seconds_per_byte
+    )
+    warned = any("slower than threshold" in r.getMessage() for r in caplog.records)
+    assert warned is slow

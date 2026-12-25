@@ -81,7 +81,8 @@ class _BatchChannel:
 
 class _CountingReader(io.RawIOBase):
     """
-    Readable view of a stream that counts the bytes read and records the error of a failed read.
+    Readable view of a stream that counts the bytes read and the seconds spent reading them, and
+    records the error of a failed read.
 
     While max_read is set, a read returns at most max_read bytes.
     """
@@ -90,6 +91,7 @@ class _CountingReader(io.RawIOBase):
         super().__init__()
         self._source = source
         self.bytes_read = 0
+        self.read_seconds = 0.0
         self.error: Optional[Exception] = None
         self.max_read: Optional[int] = None
 
@@ -97,6 +99,7 @@ class _CountingReader(io.RawIOBase):
         return True
 
     def read(self, size: Optional[int] = -1) -> bytes:
+        start = time.perf_counter()
         try:
             if size is None or size < 0:
                 data = self._source.read()
@@ -107,6 +110,7 @@ class _CountingReader(io.RawIOBase):
         except Exception as e:
             self.error = e
             raise
+        self.read_seconds += time.perf_counter() - start
         self.bytes_read += len(data)
         return data
 
@@ -230,7 +234,7 @@ class ResultSetDownloadHandler:
         after a failure while reading its body.
         """
 
-        start_time = time.time()
+        start_time = time.perf_counter()
         decode_error = None
         # Omitted on the first attempt: urllib3 keeps the HTTP client's retry policy across
         # redirects only when no retries argument was given
@@ -246,6 +250,7 @@ class ResultSetDownloadHandler:
             enforce_content_length=True,
             **retry_kwargs,
         ) as response:
+            response_seconds = time.perf_counter() - start_time
             if response.status >= 400:
                 raise Exception(f"HTTP {response.status}: {response.data.decode()}")
             body = _CountingReader(response)
@@ -297,8 +302,9 @@ class ResultSetDownloadHandler:
                 "Failure to convert arrow based file to arrow table", decode_error
             )
 
-        # Log download metrics
-        download_duration = time.time() - start_time
+        # Log download metrics. The body is read while its batches are decoded and published,
+        # so only the time until the response and the time in its reads count as download time
+        download_duration = response_seconds + body.read_seconds
         self._log_download_metrics(
             self.link.fileLink, body.bytes_read, download_duration
         )
