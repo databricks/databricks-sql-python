@@ -240,9 +240,10 @@ def _http_client(*responses, attempts=3, duration=None):
     pool = Mock()
     pool.responses = list(responses)
 
-    def request(method, url, retries=None, **kwargs):
-        if retries is None:
-            retries = http_client._retry_policy
+    def request(method, url, **kwargs):
+        retries = kwargs.get("retries", http_client._retry_policy)
+        # An explicit retries=None would make urllib3 drop the client's policy on a redirect
+        assert retries is not None
         while True:
             response = pool.responses.pop(0)
             if isinstance(response, Exception):

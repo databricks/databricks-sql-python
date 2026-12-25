@@ -231,6 +231,9 @@ class ResultSetDownloadHandler:
 
         start_time = time.time()
         decode_error = None
+        # Omitted on the first attempt: urllib3 keeps the HTTP client's retry policy across
+        # redirects only when no retries argument was given
+        retry_kwargs = {} if retries is None else {"retries": retries}
 
         with self._http_client.request_context(
             method=HttpMethod.GET,
@@ -240,7 +243,7 @@ class ResultSetDownloadHandler:
             preload_content=False,
             # A body cut short raises, so it is retried rather than decoded as a corrupt file
             enforce_content_length=True,
-            retries=retries,
+            **retry_kwargs,
         ) as response:
             if response.status >= 400:
                 raise Exception(f"HTTP {response.status}: {response.data.decode()}")
