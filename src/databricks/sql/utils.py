@@ -432,8 +432,10 @@ class CloudFetchQueue(ResultSetQueue, ABC):
                 pyarrow.Table.from_batches([batch]), self.description
             )
 
-        # At this point, whether the file has extraneous rows or not, all of its rows should have been read
-        assert downloaded_file.row_count == self._current_file_rows_read
+        # At this point, whether the file has extraneous rows or not, all of its rows should have been read.
+        # Raised explicitly, so a file with fewer rows than expected also fails under python -O
+        if downloaded_file.row_count != self._current_file_rows_read:
+            raise AssertionError
         # Read to the end of the file, so a failure after its last batch is raised
         while downloaded_file.batches.next_batch() is not None:
             pass
