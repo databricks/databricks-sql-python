@@ -84,7 +84,8 @@ class _CountingReader(io.RawIOBase):
     Readable view of a stream that counts the bytes read and the seconds spent reading them, and
     records the error of a failed read.
 
-    While max_read is set, a read returns at most max_read bytes.
+    While max_read is set, a read returns at most max_read bytes. A read returns fewer bytes than
+    asked only at the end of the stream.
     """
 
     def __init__(self, source) -> None:
@@ -107,6 +108,16 @@ class _CountingReader(io.RawIOBase):
                 if self.max_read is not None:
                     size = min(size, self.max_read)
                 data = self._source.read(size)
+                if 0 < len(data) < size:
+                    # urllib3 1.26 returns the end of a body cut short as a short read and raises
+                    # only on the next read, which the Arrow reader would not make: it fails the
+                    # short read as a corrupt file. Read on, so that error is raised and retried
+                    chunks = [data]
+                    remaining = size - len(data)
+                    while remaining and (chunk := self._source.read(remaining)):
+                        chunks.append(chunk)
+                        remaining -= len(chunk)
+                    data = b"".join(chunks)
         except Exception as e:
             self.error = e
             raise

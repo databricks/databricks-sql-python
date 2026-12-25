@@ -465,6 +465,35 @@ def test_mid_body_failure_resumes_without_duplicates(caplog):
 
 
 @requires_pyarrow
+def test_body_cut_short_is_retried():
+    """
+    A body that ends inside batch 2, before its Content-Length, is retried and every row is
+    published once. With decode_content off, urllib3 2 reads it as urllib3 1.26 always does: the
+    bytes before the cut come as a short read and only the next read raises. Prevents that short
+    read from reaching the Arrow reader, which fails it as a corrupt file without a next read, so
+    the download fails instead of being retried. Other bodies here end at their Content-Length.
+    """
+    batches = _record_batches(3, 4, 5)
+    data, batch_ends = _arrow_stream(batches)
+    http_client, pool = _http_client(
+        _response(
+            data[: (batch_ends[0] + batch_ends[1]) // 2],
+            headers={"content-length": str(len(data))},
+            decode_content=False,
+            enforce_content_length=True,
+        ),
+        _response(data),
+    )
+    handler = _handler(http_client, row_count=12)
+
+    with patch("time.sleep"):
+        handler.run()
+
+    _assert_batches_equal(_read_all(handler.file), batches)
+    assert pool.request.call_count == 2
+
+
+@requires_pyarrow
 @pytest.mark.parametrize(
     "attempts, duration, expected_waits, error",
     [
