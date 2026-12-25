@@ -338,6 +338,25 @@ class CloudFetchQueueSuite(unittest.TestCase):
             queue = self.create_queue(description=RECORD_DESCRIPTION)
             assert ids(queue.remaining_rows()) == [0, 1, 2, 3, 4]
 
+    def test_fetch_ending_at_batch_end_does_not_read_next_batch(self):
+        """
+        A fetch of exactly the rows left in the current batch returns without reading the next
+        batch, which the following fetch reads. Prevents a fetch from waiting for the next batch
+        to download before returning rows it already has, which the rows returned do not show.
+        """
+        downloaded_file = DownloadedFile(Mock(), 0, 7)
+        next_batch = downloaded_file.batches.next_batch
+        next_batch.side_effect = [*_record_batches(3, 4), None]
+        with next_downloaded_files(downloaded_file):
+            queue = self.create_queue(description=RECORD_DESCRIPTION)
+            assert next_batch.call_count == 1
+
+            assert ids(queue.next_n_rows(3)) == [0, 1, 2]
+            assert next_batch.call_count == 1
+
+            assert ids(queue.next_n_rows(4)) == [3, 4, 5, 6]
+            assert next_batch.call_count == 2
+
     def test_extraneous_rows_trimmed_mid_batch(self):
         """
         Rows past link.rowCount are dropped inside the batch where the count ends, and the next

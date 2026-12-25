@@ -338,16 +338,18 @@ class CloudFetchQueue(ResultSetQueue, ABC):
         results = self.table.slice(0, 0)
         partial_result_chunks = [results]
         while num_rows > 0 and self.table:
+            # Replace current table with the next table if we are at the end of the current table.
+            # Only done when more rows are needed, so rows already read are not held back
+            # waiting for the next table
+            if self.table_row_index == self.table.num_rows:
+                self.table = self._advance_table()
+                self.table_row_index = 0
+                continue
             # Get remaining of num_rows or the rest of the current table, whichever is smaller
             length = min(num_rows, self.table.num_rows - self.table_row_index)
             table_slice = self.table.slice(self.table_row_index, length)
             partial_result_chunks.append(table_slice)
             self.table_row_index += table_slice.num_rows
-
-            # Replace current table with the next table if we are at the end of the current table
-            if self.table_row_index == self.table.num_rows:
-                self.table = self._advance_table()
-                self.table_row_index = 0
             num_rows -= table_slice.num_rows
 
         logger.debug("CloudFetchQueue: collected {} next rows".format(results.num_rows))
