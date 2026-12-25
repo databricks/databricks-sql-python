@@ -45,6 +45,7 @@ if TYPE_CHECKING:
         TSparkArrowResultLink,
         TSparkRowSetType,
     )
+    from databricks.sql.cloudfetch.downloader import DownloadedFile
 from databricks.sql.types import SSLOptions
 from databricks.sql.backend.types import CommandId
 from databricks.sql.telemetry.models.event import StatementType
@@ -303,6 +304,10 @@ class CloudFetchQueue(ResultSetQueue, ABC):
         self.table = None
         self.table_row_index = 0
 
+        # File whose record batches are read into self.table, one batch at a time
+        self._current_file: Optional[DownloadedFile] = None
+        self._current_file_rows_read = 0
+
         # Initialize download manager
         self.download_manager = ResultFileDownloadManager(
             links=[],
@@ -341,7 +346,7 @@ class CloudFetchQueue(ResultSetQueue, ABC):
 
             # Replace current table with the next table if we are at the end of the current table
             if self.table_row_index == self.table.num_rows:
-                self.table = self._create_next_table()
+                self.table = self._advance_table()
                 self.table_row_index = 0
             num_rows -= table_slice.num_rows
 
@@ -367,12 +372,19 @@ class CloudFetchQueue(ResultSetQueue, ABC):
             )
             partial_result_chunks.append(table_slice)
             self.table_row_index += table_slice.num_rows
-            self.table = self._create_next_table()
+            self.table = self._advance_table()
             self.table_row_index = 0
         return concat_table_chunks(partial_result_chunks)
 
+    def _advance_table(self) -> Union["pyarrow.Table", None]:
+        """Get the next batch of the current file, or the first batch of the next file once it is read."""
+        table = self._next_batch_table()
+        if table is None:
+            table = self._create_next_table()
+        return table
+
     def _create_table_at_offset(self, offset: int) -> Union["pyarrow.Table", None]:
-        """Create next table at the given row offset"""
+        """Create next table from the first batch of the file at the given row offset"""
 
         # Create next table by retrieving the logical next downloaded file, or return None to signal end of queue
         downloaded_file = self.download_manager.get_next_downloaded_file(offset)
@@ -382,19 +394,38 @@ class CloudFetchQueue(ResultSetQueue, ABC):
             )
             # None signals no more Arrow tables can be built from the remaining handlers if any remain
             return None
-        arrow_table = create_arrow_table_from_arrow_file(
-            downloaded_file.file_bytes, self.description
-        )
+        self._current_file = downloaded_file
+        self._current_file_rows_read = 0
+        return self._next_batch_table()
 
-        # The server rarely prepares the exact number of rows requested by the client in cloud fetch.
-        # Subsequently, we drop the extraneous rows in the last file if more rows are retrieved than requested
-        if arrow_table.num_rows > downloaded_file.row_count:
-            arrow_table = arrow_table.slice(0, downloaded_file.row_count)
+    def _next_batch_table(self) -> Union["pyarrow.Table", None]:
+        """Create a table from the next non-empty batch of the current file, or return None once all its rows are read"""
+        downloaded_file = self._current_file
+        if downloaded_file is None:
+            return None
+        while self._current_file_rows_read < downloaded_file.row_count:
+            batch = downloaded_file.batches.next_batch()
+            if batch is None:
+                break
+            # An empty table would signal the end of the results
+            if batch.num_rows == 0:
+                continue
+            # The server rarely prepares the exact number of rows requested by the client in cloud fetch.
+            # Subsequently, we drop the extraneous rows in the last file if more rows are retrieved than requested
+            batch = batch.slice(
+                0, downloaded_file.row_count - self._current_file_rows_read
+            )
+            self._current_file_rows_read += batch.num_rows
+            return convert_decimals_in_arrow_table(
+                pyarrow.Table.from_batches([batch]), self.description
+            )
 
-        # At this point, whether the file has extraneous rows or not, the arrow table should have the correct num rows
-        assert downloaded_file.row_count == arrow_table.num_rows
-
-        return arrow_table
+        # At this point, whether the file has extraneous rows or not, all of its rows should have been read
+        assert downloaded_file.row_count == self._current_file_rows_read
+        # Read to the end of the file, so a failure after its last batch is raised
+        while downloaded_file.batches.next_batch() is not None:
+            pass
+        return None
 
     @abstractmethod
     def _create_next_table(self) -> Union["pyarrow.Table", None]:
@@ -408,6 +439,7 @@ class CloudFetchQueue(ResultSetQueue, ABC):
         return create_arrow_table_from_arrow_file(self.schema_bytes, self.description)
 
     def close(self):
+        self._current_file = None
         self.download_manager._shutdown_manager()
 
 
@@ -482,11 +514,13 @@ class ThriftCloudFetchQueue(CloudFetchQueue):
             )
         )
         arrow_table = self._create_table_at_offset(self.start_row_index)
-        if arrow_table:
-            self.start_row_index += arrow_table.num_rows
+        # The table holds the first batch of the file and _advance_table reads the rest,
+        # so the start row moves past the whole file
+        if arrow_table and self._current_file:
+            self.start_row_index += self._current_file.row_count
             logger.debug(
                 "ThriftCloudFetchQueue: Found downloaded file, row count: {}, new start offset: {}".format(
-                    arrow_table.num_rows, self.start_row_index
+                    self._current_file.row_count, self.start_row_index
                 )
             )
         return arrow_table
