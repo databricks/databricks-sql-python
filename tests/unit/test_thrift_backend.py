@@ -2971,6 +2971,12 @@ class ThriftBackendTestSuite(unittest.TestCase):
                 str(cm.exception),
                 "incorrect error thrown for initial namespace {}".format((cat, schem)),
             )
+            self.assertIn(
+                "initial catalog to {}".format(cat),
+                str(cm.exception),
+                "error message should name the requested catalog {}".format(cat),
+            )
+            self.assertNotIn("{}", str(cm.exception))
 
         for cat, schem in passing_ns_args:
             tcli_service_instance.OpenSession.return_value = (
