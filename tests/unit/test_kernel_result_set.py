@@ -402,13 +402,21 @@ def test_native_rows_fallback_and_errors(case, monkeypatch):
         if case == "use_inf_as_na"
         else contextlib.nullcontext()
     )
-    # Setting the deprecated option warns; the fetches themselves do not.
+    # Setting and resetting the deprecated option warns; the fetches must not.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", FutureWarning)
-        with inf_as_na:
+        inf_as_na.__enter__()
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
             rs = result_set()
             got = [rs.fetchone()] + rs.fetchmany(1) + rs.fetchall()
+    finally:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            inf_as_na.__exit__(None, None, None)
 
+    assert not [w for w in caught if issubclass(w.category, FutureWarning)]
     assert [tuple(row) for row in got] == expected
     assert all(
         type(row) is Row and row.__fields__ == tuple(schema.names) for row in got
