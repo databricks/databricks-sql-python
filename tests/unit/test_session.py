@@ -1613,3 +1613,22 @@ def test_kernel_embedded_port_wins_over_explicit_port():
     assert received.get("embedded") == b"\x16", received
     assert "explicit" not in received, received
     assert "explicit_error" in received, received
+
+
+@pytest.mark.parametrize("tags", [{"team": "new"}, {}])
+@patch("databricks.sql.session.ThriftDatabricksClient")
+def test_connection_overrides_leave_shared_configuration_unchanged(mock_client, tags):
+    config = {"QUERY_TAGS": "team:original", "spark.sql.ansi.enabled": "true"}
+    original = config.copy()
+    with databricks.sql.connect(
+        **TestSession.DUMMY_CONNECTION_ARGS,
+        session_configuration=config,
+        query_tags=tags,
+        enable_metric_view_metadata=True,
+    ):
+        sent = mock_client.return_value.open_session.call_args.kwargs[
+            "session_configuration"
+        ]
+        assert sent.get("QUERY_TAGS") == ("team:new" if tags else None)
+        assert sent["spark.sql.thriftserver.metadata.metricview.enabled"] == "true"
+        assert config == original
