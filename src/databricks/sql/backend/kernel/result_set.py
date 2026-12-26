@@ -34,9 +34,10 @@ import logging
 from collections import deque
 from typing import Any, Deque, List, Optional, TYPE_CHECKING, cast
 
+import pandas
 import pyarrow
 
-from databricks.sql.backend.kernel._errors import wrap_kernel_exception
+from databricks.sql.backend.kernel._errors import _kernel, wrap_kernel_exception
 from databricks.sql.backend.kernel.type_mapping import description_from_arrow_schema
 from databricks.sql.backend.types import CommandId, CommandState
 from databricks.sql.result_set import ResultSet
@@ -47,6 +48,28 @@ if TYPE_CHECKING:
     from databricks.sql.backend.kernel.client import KernelDatabricksClient
 
 logger = logging.getLogger(__name__)
+
+# The kernel's native Arrow-to-Row converter. Kernel wheels that predate it
+# leave this None, and row fetches keep ``ResultSet._convert_arrow_table``.
+_rows_from_arrow = getattr(_kernel, "rows_from_arrow", None)
+
+_INF = float("inf")
+
+
+def _native_rows(
+    table: pyarrow.Table, fields: Row, nan_as_none: bool
+) -> Optional[List[Row]]:
+    """Convert ``table`` to rows with the kernel's ``rows_from_arrow``.
+
+    Returns None when the installed kernel has no converter or does not
+    convert the table's schema.
+    """
+    if _rows_from_arrow is None:
+        return None
+    try:
+        return _rows_from_arrow(table, fields, nan_as_none)
+    except Exception as exc:
+        raise wrap_kernel_exception("rows_from_arrow", exc) from exc
 
 
 class KernelResultSet(ResultSet):
@@ -100,6 +123,9 @@ class KernelResultSet(ResultSet):
         # stays O(1) instead of walking the deque.
         self._buffered_count: int = 0
         self._exhausted: bool = False
+        # Whether the kernel converts this result's schema to rows. Set on
+        # the first row fetch, so Arrow-only fetches never probe.
+        self._native_rows_eligible: Optional[bool] = None
 
     # ----- internal helpers -----
 
@@ -187,6 +213,40 @@ class KernelResultSet(ResultSet):
             return pyarrow.Table.from_batches([], schema=self._schema)
         return pyarrow.Table.from_batches(chunks, schema=self._schema)
 
+    def _row_fields(self) -> Row:
+        return Row(*[c[0] for c in self.description])
+
+    def _nan_as_none(self) -> bool:
+        # The pandas conversion maps NaN to None; disable_pandas keeps NaN.
+        return self.connection.disable_pandas is not True
+
+    def _use_native_rows(self) -> bool:
+        """Whether this row fetch converts with the kernel's
+        ``rows_from_arrow`` instead of ``_convert_arrow_table``."""
+        if self._native_rows_eligible is None:
+            # Eligibility depends on the schema alone, so probe it once
+            # with an empty table.
+            self._native_rows_eligible = (
+                _native_rows(
+                    pyarrow.Table.from_batches([], schema=self._schema),
+                    self._row_fields(),
+                    self._nan_as_none(),
+                )
+                is not None
+            )
+        if not self._native_rows_eligible:
+            return False
+        # With pandas' deprecated mode.use_inf_as_na option on, the pandas
+        # conversion also maps +/-inf to None. pandas 3 removed the option.
+        return not (self._nan_as_none() and pandas.isna(_INF))
+
+    def _convert_rows(self, table: pyarrow.Table) -> List[Row]:
+        if not self._use_native_rows():
+            return self._convert_arrow_table(table)
+        return cast(
+            List[Row], _native_rows(table, self._row_fields(), self._nan_as_none())
+        )
+
     # ----- Arrow fetches -----
 
     def fetchall_arrow(self) -> pyarrow.Table:
@@ -207,7 +267,7 @@ class KernelResultSet(ResultSet):
         if self._buffered_rows() == 0:
             return None
         table = self._take_buffered(1)
-        rows = self._convert_arrow_table(table)
+        rows = self._convert_rows(table)
         return rows[0] if rows else None
 
     def fetchmany(self, size: int) -> List[Row]:
@@ -217,10 +277,22 @@ class KernelResultSet(ResultSet):
             return []
         self._ensure_buffered(size)
         table = self._take_buffered(size)
-        return self._convert_arrow_table(table)
+        return self._convert_rows(table)
 
     def fetchall(self) -> List[Row]:
-        return self._convert_arrow_table(self._drain())
+        if not self._use_native_rows():
+            return self._convert_arrow_table(self._drain())
+        # Convert each batch as it is pulled, so the rest of the result is
+        # never held as one Arrow table next to its rows.
+        fields = self._row_fields()
+        nan_as_none = self._nan_as_none()
+        rows: List[Row] = []
+        while self._ensure_buffered(1) > 0:
+            batch_rows = _native_rows(
+                self._take_buffered(self._buffered_count), fields, nan_as_none
+            )
+            rows += cast(List[Row], batch_rows)
+        return rows
 
     def close(self) -> None:
         """Close the underlying kernel handle and notify the backend.
