@@ -3094,6 +3094,9 @@ class ThriftBackendTestSuite(unittest.TestCase):
                 {b"Spark:DataType:SqlName": b"GEOGRAPHY"},
                 "geography",
             ),
+            ("time_col", {b"Spark:DataType:SqlName": b"TIME(6)"}, "time"),
+            ("time_no_precision_col", {b"Spark:DataType:SqlName": b"TIME"}, "time"),
+            ("time_lower_col", {b"Spark:DataType:SqlName": b"time(3)"}, "time"),
             ("normal_col", {}, "string"),
             (
                 "weird_field",
@@ -3142,6 +3145,7 @@ class ThriftBackendTestSuite(unittest.TestCase):
                     ("variant_col", ttypes.TTypeId.STRING_TYPE),
                     ("geometry_col", ttypes.TTypeId.STRING_TYPE),
                     ("geography_col", ttypes.TTypeId.STRING_TYPE),
+                    ("time_col", ttypes.TTypeId.STRING_TYPE),
                 ],
                 [
                     ("regular_col", {}),
@@ -3154,12 +3158,14 @@ class ThriftBackendTestSuite(unittest.TestCase):
                         "geography_col",
                         {b"Spark:DataType:SqlName": b"GEOGRAPHY(4326)"},
                     ),
+                    ("time_col", {b"Spark:DataType:SqlName": b"TIME(6)"}),
                 ],
                 [
                     ("regular_col", "string"),
                     ("variant_col", "variant"),
                     ("geometry_col", "geometry"),
                     ("geography_col", "geography"),
+                    ("time_col", "time"),
                 ],
             ),
             (

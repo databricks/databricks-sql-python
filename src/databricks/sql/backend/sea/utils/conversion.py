@@ -71,6 +71,7 @@ class SqlType:
     # Date/Time types
     DATE = "date"  # Maps to TTypeId.DATE_TYPE
     TIMESTAMP = "timestamp"  # Maps to TTypeId.TIMESTAMP_TYPE
+    TIME = "time"  # No TTypeId; TIME arrives as STRING in Thrift and as time32/time64 in Arrow
     INTERVAL_YEAR_MONTH = (
         "interval_year_month"  # Maps to TTypeId.INTERVAL_YEAR_MONTH_TYPE
     )
