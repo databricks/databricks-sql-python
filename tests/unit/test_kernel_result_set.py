@@ -476,9 +476,10 @@ def test_native_rows_match_legacy_conversion(disable_pandas, monkeypatch):
     )
     d128 = Decimal("-1234567890123456789012345678.9012345678")
     d256 = Decimal("9" * 56 + "." + "1" * 20)
+    # Unary minus rounds to the 28-digit decimal context; copy_negate is exact.
     rows = [
         (-128, -32768, -(2**31), -(2**63), 0, True, 1.5, -0.0)
-        + (d128, -d256, date(1, 1, 1), "", "large", b""),
+        + (d128, d256.copy_negate(), date(1, 1, 1), "", "large", b""),
         (127, 32767, 2**31 - 1, 2**63 - 1, 2**64 - 1, False, _NAN, _NAN)
         + (Decimal("0E-10"), d256, date(9999, 12, 31), "h\u00e9llo \u4e16\u754c")
         + ("", b"\x00\xff"),
