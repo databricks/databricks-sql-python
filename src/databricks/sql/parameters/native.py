@@ -147,7 +147,10 @@ class DbsqlParameterBase:
             TSparkParameterValueArg,
         )
 
-        return TSparkParameterValueArg(value=str(self.value), type=self._cast_expr())
+        return TSparkParameterValueArg(
+            value=None if self.value is None else str(self.value),
+            type=self._cast_expr(),
+        )
 
     def _cast_expr(self):
         return self.CAST_EXPR
