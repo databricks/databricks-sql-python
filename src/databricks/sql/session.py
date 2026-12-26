@@ -569,7 +569,7 @@ class Session:
         try:
             self.backend.close_session(self._session_id)
         except RequestError as e:
-            if isinstance(e.args[1], SessionAlreadyClosedError):
+            if len(e.args) > 1 and isinstance(e.args[1], SessionAlreadyClosedError):
                 logger.info("Session was closed by a prior request")
         except DatabaseError as e:
             if "Invalid SessionHandle" in str(e):

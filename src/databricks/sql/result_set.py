@@ -189,7 +189,7 @@ class ResultSet(ABC):
             ):
                 self.backend.close_command(self.command_id)
         except RequestError as e:
-            if isinstance(e.args[1], CursorAlreadyClosedError):
+            if len(e.args) > 1 and isinstance(e.args[1], CursorAlreadyClosedError):
                 logger.info("Operation was canceled by a prior request")
         finally:
             self.has_been_closed_server_side = True
