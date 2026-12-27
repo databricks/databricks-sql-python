@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import time
 import re
-from typing import Any, Dict, Tuple, List, Optional, Union, TYPE_CHECKING, Set
+from typing import Any, BinaryIO, Dict, Tuple, List, Optional, Union, TYPE_CHECKING, Set
 
 from databricks.sql.backend.sea.models.base import (
     ExternalLink,
@@ -482,6 +482,7 @@ class SeaDatabricksClient(DatabricksClient):
         enforce_embedded_schema_correctness: bool,
         row_limit: Optional[int] = None,
         query_tags: Optional[Dict[str, Optional[str]]] = None,
+        input_stream: Optional[BinaryIO] = None,
     ) -> Union[SeaResultSet, None]:
         """
         Execute a SQL command using the SEA backend.

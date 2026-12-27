@@ -115,6 +115,18 @@ export HTTPS_PROXY="http://proxy.company.com:8080"
 python your_script.py
 ```
 
+**Kernel backend (`use_kernel=True`):** `negotiate` also works on the kernel
+backend, including connections that recover onto it. It needs the
+`requests-kerberos` package, which the `[kernel]` extra does not install, and
+an `http://` proxy. The proxy is discovered as above, with `ALL_PROXY` used
+when no scheme-specific variable is set. The workspace host bypasses the proxy
+when `NO_PROXY` or the system bypass list matches it. Other hosts, such as
+CloudFetch storage, honor only `NO_PROXY`. Every new connection to the proxy
+gets a fresh token, which is sent only to the proxy. If no token can be created
+(no ticket, expired ticket, missing package), the connection fails before any
+request. It never falls back to Basic or a direct connection. An `http://`
+workspace fails at connect.
+
 ## Proxy Bypass
 
 The connector respects system proxy bypass rules. Requests to hosts listed in `NO_PROXY` or system bypass lists will connect directly, bypassing the proxy.

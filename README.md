@@ -59,6 +59,11 @@ Notes:
 - Authentication supports PAT (`access_token`), OAuth M2M/U2M, and SP-wide
   workload identity federation (`identity_federation_client_id`).
 
+For Lakehouse Real-Time, submit asynchronous statements and poll or fetch results
+through the submitting connection. Re-fetching and concurrent status polling on
+that connection are supported. Submitting on one connection and polling or
+fetching through another connection is unsupported.
+
 
 ```bash
 export DATABRICKS_HOST=********.databricks.com
@@ -98,7 +103,7 @@ or to a Databricks Runtime interactive cluster (e.g. /sql/protocolv1/o/123456789
 
 ## Transaction Support
 
-The connector supports multi-statement transactions with manual commit/rollback control. Set `connection.autocommit = False` to disable autocommit mode, then use `connection.commit()` and `connection.rollback()` to control transactions.
+The connector supports multi-statement transactions with manual commit/rollback control. Connect with `ignore_transactions=False` (the default is `True`) to enable transaction APIs. Set `connection.autocommit = False` to disable autocommit mode, then use `connection.commit()` and `connection.rollback()` to control transactions.
 
 For detailed documentation, examples, and best practices, see **[TRANSACTIONS.md](TRANSACTIONS.md)**.
 
