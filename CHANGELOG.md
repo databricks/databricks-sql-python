@@ -1,8 +1,51 @@
 # Release History
 
 # Unreleased
+- Support `_proxy_auth_method="negotiate"` (Kerberos proxy authentication) on kernel connections. It requires the `requests-kerberos` package.
+- Support Volume `PUT`, `GET` and `REMOVE` on kernel connections (`use_kernel=True`), including `input_stream` uploads. Local paths must be within `staging_allowed_local_path`.
 - Fix: transport failures (connection refused, proxy/tunnel errors) on the Thrift backend raise `RequestError` (`OperationalError`) instead of a raw `urllib3` exception.
 - Fix: an explicitly empty `access_token` raises `No valid authentication settings! access_token is empty` instead of silently starting the interactive browser OAuth login, including when a known Reyden warehouse skips Thrift. Explicit `auth_type`, `credentials_provider` and certificate authentication still take precedence.
+
+# 4.11.0 (2026-12-09)
+- Upgrade Databricks SQL Kernel to 1.7.0, the first non-yanked kernel release on PyPI with support for `credentials_provider`, `_port`, `_connection_uri`, and `enable_query_result_lz4_compression` on kernel connections.
+- Allow compatible installed PyArrow versions to remain in place on NumPy 1.x environments, including DBR 15.4 and 16.4.
+- Support SOCKS proxies configured through the environment on kernel connections.
+- Offer post-quantum TLS key exchange on kernel connections by default. Set `DATABRICKS_KERNEL_DISABLE_PQC=1` to disable it.
+- Prevent a kernel TLS write after a peer reset from terminating a process that uses the default `SIGPIPE` handler.
+- Preserve metadata rows with a null or empty table type on kernel connections.
+- Speed up `fetchone()`, `fetchmany()`, and `fetchall()` when building result rows.
+
+# 4.10.0 (2026-11-24)
+- Upgrade Databricks SQL Kernel to 1.5.0, with lower overhead for buffered fetches and closing drained cursors, and Arrow and Quinn security updates.
+- Kernel TLS certificate errors fail after one attempt and report the underlying cause, including for CloudFetch.
+- A failed OAuth token request fails kernel connections immediately instead of authenticating again.
+- Fix file-descriptor leaks when closing kernel connections, including OAuth connections.
+- Kernel CloudFetch downloads keep progressing across result pages and respond to cancellation.
+- Fix the kernel backend ignoring `use_cloud_fetch=False`.
+- Omit presigned CloudFetch URL query strings from kernel errors and debug logs.
+- Preserve affected-row counts from immediately completed kernel statements.
+- Honor `max_download_threads` on kernel connections; invalid values raise `ValueError` with `use_kernel=True`.
+- Forward `telemetry_flush_interval_ms` to the kernel, which previously ignored it.
+- Report `cursor.rowcount` after asynchronous DML completes on the Thrift and kernel backends.
+- Fix `use_inline_params=True` rendering a sequence after `IN` as `ARRAY(...)`, which Spark rejects ([#629](https://github.com/databricks/databricks-sql-python/issues/629)).
+- Speed up Thrift response handling for wide results and metadata calls.
+- Update oauthlib to 4.0.1 to address security findings.
+
+# 4.9.0 (2026-11-04)
+- Upgrade Databricks SQL Kernel to 1.4.0, which keeps Lakehouse Real-Time session affinity and flushes shared telemetry only after the final session closes.
+- Preserve the originating session when re-fetching or concurrently polling async statements on the kernel backend.
+
+# 4.8.0 (2026-10-24)
+- Upgrade Databricks SQL Kernel to 1.3.0 to address security findings.
+- Update locked Black and certifi dependencies to address security findings.
+- Fix Arrow result fetching for queries that return duplicate column names.
+
+# 4.7.0 (2026-10-20)
+- Upgrade Databricks SQL Kernel to 1.2.0.
+- Add the kernel-only `enable_geospatial_support` option (default `False`) to return GEOMETRY / GEOGRAPHY values as SRID/WKB objects instead of WKT/EWKT strings.
+- Add opt-in `escape_catalog_name` support (default `False`) for metadata queries on Thrift and kernel connections.
+- Share feature-flag values across connections to the same workspace, with typed reads and coordinated refreshes.
+- Allow Apache Thrift 0.25.x and OAuthlib 4.x, including security fixes while preserving support for large Thrift results.
 
 # 4.6.0 (2026-09-24)
 - Upgrade Databricks SQL Kernel to 1.1.0; the kernel dependency is now stable and no longer experimental.
