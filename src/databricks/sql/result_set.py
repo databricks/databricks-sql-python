@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from databricks.sql.backend.thrift_backend import ThriftDatabricksClient
     from databricks.sql.client import Connection
 from databricks.sql.backend.databricks_client import DatabricksClient
-from databricks.sql.types import Row
+from databricks.sql.types import Row, _create_rows
 from databricks.sql.exc import RequestError, CursorAlreadyClosedError
 from databricks.sql.utils import (
     ColumnTable,
@@ -100,9 +100,9 @@ class ResultSet(ABC):
         ResultRow = Row(*column_names)
 
         if self.connection.disable_pandas is True:
-            return [
-                ResultRow(*[v.as_py() for v in r]) for r in zip(*table.itercolumns())
-            ]
+            return _create_rows(
+                ResultRow, ([v.as_py() for v in r] for r in zip(*table.itercolumns()))
+            )
 
         # Need to use nullable types, as otherwise type can change when there are missing values.
         # See https://arrow.apache.org/docs/python/pandas.html#nullable-types
@@ -134,7 +134,7 @@ class ResultSet(ABC):
         scalar_indices = [i for i in range(table.num_columns) if i not in nested]
 
         res = None
-        if scalar_indices:
+        if scalar_indices or not nested:
             scalar_table = table.select(scalar_indices) if nested else table
             # Need to rename columns, as the to_pandas function cannot handle duplicate column names
             scalar_table = scalar_table.rename_columns(
@@ -147,20 +147,31 @@ class ResultSet(ABC):
             )
             res = df.to_numpy(na_value=None, dtype="object")
 
-        if not nested:
-            return [ResultRow(*v) for v in res]
-
         rows = []
-        for position in range(table.num_rows):
-            scalars = iter(res[position]) if res is not None else iter(())
-            rows.append(
-                ResultRow(
-                    *[
-                        nested[index][position] if index in nested else next(scalars)
-                        for index in range(table.num_columns)
+        if not nested:
+            for start in range(0, len(res), 1024):
+                rows += _create_rows(ResultRow, res[start : start + 1024].tolist())
+            return rows
+
+        nested_columns = [
+            nested[index] if index in nested else None
+            for index in range(table.num_columns)
+        ]
+        for start in range(0, table.num_rows, 1024):
+            stop = min(start + 1024, table.num_rows)
+            scalar_rows = (
+                res[start:stop].tolist() if res is not None else [[]] * (stop - start)
+            )
+            chunk = []
+            for position, scalar_values in zip(range(start, stop), scalar_rows):
+                scalars = iter(scalar_values)
+                chunk.append(
+                    [
+                        column[position] if column is not None else next(scalars)
+                        for column in nested_columns
                     ]
                 )
-            )
+            rows += _create_rows(ResultRow, chunk)
         return rows
 
     @property
@@ -324,14 +335,14 @@ class ThriftResultSet(ResultSet):
     def _convert_columnar_table(self, table):
         column_names = [c[0] for c in self.description]
         ResultRow = Row(*column_names)
-        result = []
-        for row_index in range(table.num_rows):
-            curr_row = []
-            for col_index in range(table.num_columns):
-                curr_row.append(table.get_item(col_index, row_index))
-            result.append(ResultRow(*curr_row))
-
-        return result
+        rows = (
+            [
+                table.get_item(col_index, row_index)
+                for col_index in range(table.num_columns)
+            ]
+            for row_index in range(table.num_rows)
+        )
+        return _create_rows(ResultRow, rows)
 
     def fetchmany_arrow(self, size: int) -> "pyarrow.Table":
         """

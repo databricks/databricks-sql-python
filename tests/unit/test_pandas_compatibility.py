@@ -401,6 +401,36 @@ class TestConvertArrowTablePandasCompat(unittest.TestCase):
         self.assertIsNone(rows[1].list_col)
         self.assertEqual(rows[2].list_col.tolist(), [2, None])
 
+    def test_mixed_nested_and_scalar_columns_across_row_batches(self):
+        """Rows are built in batches of 1024; nested and scalar values must stay aligned."""
+        count = 2500
+        table = pa.table(
+            {
+                "id": pa.array(range(count), type=pa.int64()),
+                "list_col": pa.array(
+                    [[i, None] if i % 2 else None for i in range(count)],
+                    type=pa.list_(pa.int64()),
+                ),
+                "name": pa.array([str(i) for i in range(count)], type=pa.string()),
+            }
+        )
+        description = [
+            (name, "t", None, None, None, None, None) for name in table.column_names
+        ]
+
+        rows = _make_result_set(description)._convert_arrow_table(table)
+
+        self.assertEqual(len(rows), count)
+        for i in (0, 1, 1023, 1024, 1025, 2047, 2048, count - 1):
+            row = rows[i]
+            self.assertEqual(row.id, i)
+            self.assertEqual(row.name, str(i))
+            if i % 2:
+                self.assertEqual(row.list_col.tolist(), [i, None])
+            else:
+                self.assertIsNone(row.list_col)
+            self.assertEqual(row.asDict()["id"], i)
+
     def test_struct_type(self):
         table = pa.table(
             {
