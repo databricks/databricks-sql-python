@@ -109,7 +109,8 @@ class ResultSetDownloadHandler:
             headers=self.link.httpHeaders,
         ) as response:
             if response.status >= 400:
-                raise Exception(f"HTTP {response.status}: {response.data.decode()}")
+                error_text = (response.data or b"").decode(errors="replace")
+                raise Exception(f"HTTP {response.status}: {error_text}")
             compressed_data = response.data
 
         # Log download metrics

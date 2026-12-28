@@ -95,9 +95,6 @@ class DownloaderTests(unittest.TestCase):
         settings.use_proxy = False
         result_link = Mock(expiryTime=1001)
 
-        # Setup mock HTTP response using helper method
-        self._setup_mock_http_response(mock_http_client, status=404, data=b"1234")
-
         d = downloader.ResultSetDownloadHandler(
             settings,
             result_link,
@@ -107,9 +104,16 @@ class DownloaderTests(unittest.TestCase):
             statement_id=Mock(),
             http_client=mock_http_client,
         )
-        with self.assertRaises(Exception) as context:
-            d.run()
-        self.assertTrue("404" in str(context.exception))
+        for body, expected in (
+            (b"1234", "1234"),
+            (b"file \xff missing", "file \ufffd missing"),
+            (b"", ""),
+        ):
+            with self.subTest(body=body):
+                self._setup_mock_http_response(mock_http_client, status=404, data=body)
+                with self.assertRaises(Exception) as context:
+                    d.run()
+                self.assertEqual(str(context.exception), f"HTTP 404: {expected}")
 
     @patch("time.time")
     def test_run_uncompressed_successful(self, mock_time):
