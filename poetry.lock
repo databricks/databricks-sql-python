@@ -7,6 +7,7 @@ description = "An abstract syntax tree for Python with inference support."
 optional = false
 python-versions = ">=3.10.0"
 groups = ["dev"]
+markers = "python_version == \"3.10\""
 files = [
     {file = "astroid-4.3.4-py3-none-any.whl", hash = "sha256:2bcd0d02648a443a4b818c952c3550091989daefac3c12d3b83b2289482e0818"},
     {file = "astroid-4.3.4.tar.gz", hash = "sha256:d515a105722b72098bbe82d430d65e635f742b6cbac3bdfaf8b7c188b87c5e39"},
@@ -14,6 +15,19 @@ files = [
 
 [package.dependencies]
 typing-extensions = {version = ">=4", markers = "python_version < \"3.11\""}
+
+[[package]]
+name = "astroid"
+version = "4.4.2"
+description = "An abstract syntax tree for Python with inference support."
+optional = false
+python-versions = ">=3.11.0"
+groups = ["dev"]
+markers = "python_version >= \"3.11\""
+files = [
+    {file = "astroid-4.4.2-py3-none-any.whl", hash = "sha256:ff895afa519262752645258412e93385c752a0d64409ebdb597ccd57a271fc25"},
+    {file = "astroid-4.4.2.tar.gz", hash = "sha256:9766f4ee4294b678dc73455546fc9a6ee403d711629a7a324dd77d61fef12dbe"},
+]
 
 [[package]]
 name = "black"
@@ -1561,28 +1575,54 @@ crypto = ["cryptography (>=3.4.0)"]
 
 [[package]]
 name = "pylint"
-version = "4.1.3"
+version = "4.1.5"
 description = "python code static checker"
 optional = false
 python-versions = ">=3.10.0"
 groups = ["dev"]
+markers = "python_version == \"3.10\""
 files = [
-    {file = "pylint-4.1.3-py3-none-any.whl", hash = "sha256:a85357cae24f33ad8d86c8f3daaa92c600ae4012b54a57299cee76000e9364cf"},
-    {file = "pylint-4.1.3.tar.gz", hash = "sha256:9928603068edfa0d1a3c167f174b099d4b97c3db75d32d0fcdd029770b4713a9"},
+    {file = "pylint-4.1.5-py3-none-any.whl", hash = "sha256:37de19e5e6c853c832ca6e7a619cecf4ba595fd4e27a4bbc576e8f29a09dcd8d"},
+    {file = "pylint-4.1.5.tar.gz", hash = "sha256:e6f1b42eefe7ac926ea0eb50f9528466610e6d77144a3e32357b992aa1adc6d5"},
 ]
 
 [package.dependencies]
 astroid = ">=4.3.4,<=4.4"
 colorama = {version = ">=0.4.5", markers = "sys_platform == \"win32\""}
-dill = [
-    {version = ">=0.2", markers = "python_version < \"3.11\""},
-    {version = ">=0.3.7", markers = "python_version >= \"3.12\""},
-    {version = ">=0.3.6", markers = "python_version == \"3.11\""},
-]
+dill = {version = ">=0.2", markers = "python_version < \"3.11\""}
 isort = ">=5,<5.13 || >5.13,<10"
 mccabe = ">=0.6,<0.8"
 platformdirs = ">=2.2"
 tomli = {version = ">=1.1", markers = "python_version < \"3.11\""}
+tomlkit = ">=0.10.1"
+
+[package.extras]
+spelling = ["pyenchant (>=3.2,<4.0)"]
+testutils = ["gitpython (>3)"]
+
+[[package]]
+name = "pylint"
+version = "4.2.1"
+description = "python code static checker"
+optional = false
+python-versions = ">=3.11.0"
+groups = ["dev"]
+markers = "python_version >= \"3.11\""
+files = [
+    {file = "pylint-4.2.1-py3-none-any.whl", hash = "sha256:fe86f1ba4647f6b43bd541f19029c2d3cf0ee96104eff96949dc46626c5da983"},
+    {file = "pylint-4.2.1.tar.gz", hash = "sha256:a3ef6a6e0d8028dcc89ca7226e4e52dafd3d1c9fd713142be9e8aeaa1e54bd0f"},
+]
+
+[package.dependencies]
+astroid = ">=4.4.2,<=4.5"
+colorama = {version = ">=0.4.5", markers = "sys_platform == \"win32\""}
+dill = [
+    {version = ">=0.3.7", markers = "python_version >= \"3.12\""},
+    {version = ">=0.3.6", markers = "python_version < \"3.12\""},
+]
+isort = ">=5,<5.13 || >5.13,<10"
+mccabe = ">=0.6,<0.8"
+platformdirs = ">=2.2"
 tomlkit = ">=0.10.1"
 
 [package.extras]
@@ -2034,18 +2074,18 @@ files = [
 
 [[package]]
 name = "urllib3"
-version = "2.8.0"
+version = "2.8.1"
 description = "HTTP library with thread-safe connection pooling, file post, and more."
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "urllib3-2.8.0-py3-none-any.whl", hash = "sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3"},
-    {file = "urllib3-2.8.0.tar.gz", hash = "sha256:63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63"},
+    {file = "urllib3-2.8.1-py3-none-any.whl", hash = "sha256:12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435"},
+    {file = "urllib3-2.8.1.tar.gz", hash = "sha256:e7d3300530d62cdca7358781619e2d9ec169098e948ec0a2c5bef45b652f6b95"},
 ]
 
 [package.extras]
-brotli = ["brotli (>=1.2.0) ; platform_python_implementation == \"CPython\"", "brotlicffi (>=1.2.0.0) ; platform_python_implementation != \"CPython\""]
+brotli = ["brotli (>=1.2.0) ; platform_python_implementation == \"CPython\"", "brotlicffi (>=1.2.1.0) ; platform_python_implementation != \"CPython\""]
 h2 = ["h2 (>=4,<5)"]
 socks = ["pysocks (>=1.5.6,!=1.5.7,<2.0)"]
 zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
