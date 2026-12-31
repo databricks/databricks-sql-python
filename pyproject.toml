@@ -53,13 +53,8 @@ requests = "^2.18.1"
 oauthlib = ">=3.1.0,<5.0.0"
 urllib3 = ">=1.26"
 python-dateutil = "^2.8.0"
-# 3.10 and 3.11-3.12 share a floor but are separate entries so the lock can
-# resolve each on its own: pyarrow 26.0.1, the first release whose bundled
-# Brotli fixes CVE-2026-111497, needs Python >= 3.11, and 3.10 stays on the
-# newest release that supports it.
 pyarrow = [
-    { version = ">=14.0.1", python = ">=3.10,<3.11", optional=true },
-    { version = ">=14.0.1", python = ">=3.11,<3.13", optional=true },
+    { version = ">=14.0.1", python = ">=3.10,<3.13", optional=true },
     { version = ">=18.0.0", python = ">=3.13,<3.14", optional=true },
     { version = ">=22.0.0", python = ">=3.14", optional=true }
 ]
