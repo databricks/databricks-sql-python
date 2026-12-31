@@ -53,8 +53,13 @@ requests = "^2.18.1"
 oauthlib = ">=3.1.0,<5.0.0"
 urllib3 = ">=1.26"
 python-dateutil = "^2.8.0"
+# 3.10 and 3.11-3.12 share a floor but are separate entries so the lock can
+# resolve each on its own: pyarrow 26.0.1, the first release whose bundled
+# Brotli fixes CVE-2026-111497, needs Python >= 3.11, and 3.10 stays on the
+# newest release that supports it.
 pyarrow = [
-    { version = ">=14.0.1", python = ">=3.10,<3.13", optional=true },
+    { version = ">=14.0.1", python = ">=3.10,<3.11", optional=true },
+    { version = ">=14.0.1", python = ">=3.11,<3.13", optional=true },
     { version = ">=18.0.0", python = ">=3.13,<3.14", optional=true },
     { version = ">=22.0.0", python = ">=3.14", optional=true }
 ]
@@ -106,6 +111,12 @@ pytz = ">=2020.1"
 numpy = [
     { version = ">=1.16.6", python = ">=3.10,<3.11" },
     { version = ">=1.23.4", python = ">=3.11" },
+]
+# Pulled in by black and pylint. The fixes for GHSA-2gh9-8m4r-2xwh and the
+# related platformdirs advisories start at 4.14.0, which needs Python >= 3.11.
+platformdirs = [
+    { version = ">=2.2", python = ">=3.10,<3.11" },
+    { version = ">=4.14.0", python = ">=3.11" },
 ]
 
 [tool.poetry.urls]
