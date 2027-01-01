@@ -19,6 +19,7 @@
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union, TypeVar
 import datetime
 import decimal
+import gc
 from ssl import SSLContext, CERT_NONE, CERT_REQUIRED, create_default_context
 
 from databricks.sql.exc import ProgrammingError
@@ -329,15 +330,31 @@ def _create_rows(fields: "Row", rows: Iterable[Sequence[Any]]) -> List["Row"]:
     so this builds the same object directly: the values as a ``Row`` tuple, with
     ``__fields__`` stored where ``Row.__setattr__`` stores it. A row with more values than
     ``fields`` raises the same ``ValueError`` as ``fields(*values)``.
+
+    Automatic cyclic garbage collection is paused while the rows are built, because
+    each row adds GC-tracked containers and would otherwise trigger repeated collector
+    passes over the growing result. GC is re-enabled on exit only if this call
+    disabled it, so a caller that already disabled GC keeps it disabled.
     """
     width = len(fields)
     new_row = tuple.__new__
     result: List[Row] = []
     append = result.append
-    for values in rows:
-        if len(values) > width:
-            raise _too_many_values_error(fields, tuple(values))
-        row = new_row(Row, values)
-        row.__dict__["__fields__"] = fields
-        append(row)
+    # GC enable/disable state is process-wide, not per thread. An overlapping call on
+    # another thread may re-enable GC before this call finishes; that only affects
+    # performance, not the rows built. A gc.disable() made by another thread while this
+    # call is running is undone when this call re-enables GC.
+    gc_was_enabled = gc.isenabled()
+    try:
+        if gc_was_enabled:
+            gc.disable()
+        for values in rows:
+            if len(values) > width:
+                raise _too_many_values_error(fields, tuple(values))
+            row = new_row(Row, values)
+            row.__dict__["__fields__"] = fields
+            append(row)
+    finally:
+        if gc_was_enabled:
+            gc.enable()
     return result
