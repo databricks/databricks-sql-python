@@ -373,7 +373,10 @@ class Connection:
         #   Set client SSL certificate.
         #   See https://docs.python.org/3/library/ssl.html#ssl.SSLContext.load_cert_chain
         # _retry_stop_after_attempts_count
-        #  The maximum number of attempts during a request retry sequence (defaults to 24)
+        #  The maximum number of retries after the first request during a
+        #  request retry sequence; a count of n allows at most n+1 requests
+        #  (defaults to 30). Applies to the Thrift backend and, with the
+        #  same semantics, to the kernel backend (use_kernel=True).
         # _socket_timeout
         #  On Thrift, the timeout in seconds for socket send, recv and connect
         #  operations. On the kernel path, a positive value is the total HTTP
