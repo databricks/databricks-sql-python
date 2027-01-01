@@ -107,6 +107,12 @@ numpy = [
     { version = ">=1.16.6", python = ">=3.10,<3.11" },
     { version = ">=1.23.4", python = ">=3.11" },
 ]
+# Pulled in by black and pylint. The fixes for GHSA-2gh9-8m4r-2xwh and the
+# related platformdirs advisories start at 4.14.0, which needs Python >= 3.11.
+platformdirs = [
+    { version = ">=2.2", python = ">=3.10,<3.11" },
+    { version = ">=4.14.0", python = ">=3.11" },
+]
 
 [tool.poetry.urls]
 "Homepage" = "https://github.com/databricks/databricks-sql-python"
