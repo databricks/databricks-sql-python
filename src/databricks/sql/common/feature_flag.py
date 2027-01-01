@@ -40,6 +40,7 @@ FEATURE_FLAGS_ENDPOINT_SUFFIX_FORMAT = (
 )
 DEFAULT_TTL_SECONDS = 900  # 15 minutes
 REFRESH_BEFORE_EXPIRY_SECONDS = 10  # Start proactive refresh 10s before expiry
+REFRESH_FAILURE_RETRY_SECONDS = 30
 
 
 @dataclass
@@ -48,6 +49,7 @@ class _CacheState:
     flags: Optional[Dict[str, str]] = None
     ttl_seconds: int = DEFAULT_TTL_SECONDS
     last_refresh_time: float = 0
+    retry_after: Optional[float] = None
     lock: Any = field(default_factory=threading.RLock)
     refresh: Optional[Future] = None
 
@@ -92,6 +94,9 @@ class FeatureFlagsContext:
         """Checks if the cache is due for a proactive background refresh."""
         if self._state.flags is None:
             return False  # Not eligible for refresh until loaded once.
+
+        if self._state.retry_after is not None:
+            return time.monotonic() >= self._state.retry_after
 
         refresh_threshold = self._state.last_refresh_time + (
             self._state.ttl_seconds - REFRESH_BEFORE_EXPIRY_SECONDS
@@ -187,15 +192,16 @@ class FeatureFlagsContext:
                 response_data = json.loads(response.data.decode())
                 ff_response = FeatureFlagsResponse.from_dict(response_data)
                 self._update_cache_from_response(ff_response)
-            else:
-                # On failure, initialize with an empty dictionary to prevent re-blocking.
-                if self._state.flags is None:
-                    self._state.flags = {}
-
+                return
         except Exception:
-            # On exception, initialize with an empty dictionary to prevent re-blocking.
+            pass
+
+        # Keep stale values (or defaults on the first failure) and throttle retries
+        # across all readers sharing this workspace state.
+        with self._state.lock:
             if self._state.flags is None:
                 self._state.flags = {}
+            self._state.retry_after = time.monotonic() + REFRESH_FAILURE_RETRY_SECONDS
 
     def _update_cache_from_response(self, ff_response: FeatureFlagsResponse):
         """Atomically updates the internal cache state from a successful server response."""
@@ -204,6 +210,7 @@ class FeatureFlagsContext:
             if ff_response.ttl_seconds is not None and ff_response.ttl_seconds > 0:
                 self._state.ttl_seconds = ff_response.ttl_seconds
             self._state.last_refresh_time = time.monotonic()
+            self._state.retry_after = None
 
 
 class FeatureFlagsContextFactory:
