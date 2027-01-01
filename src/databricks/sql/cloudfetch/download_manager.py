@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 
-from concurrent.futures import ThreadPoolExecutor, Future
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Union, Tuple, Optional, TYPE_CHECKING
 
 from databricks.sql.cloudfetch.downloader import (
@@ -47,7 +47,7 @@ class ResultFileDownloadManager:
             self._pending_links.append((i, link))
         self.chunk_id += len(links)
 
-        self._download_tasks: List[Future[DownloadedFile]] = []
+        self._download_tasks: List[ResultSetDownloadHandler] = []
         self._max_download_threads: int = max_download_threads
         self._thread_pool = ThreadPoolExecutor(max_workers=self._max_download_threads)
 
@@ -64,10 +64,10 @@ class ResultFileDownloadManager:
         Get next file that starts at given offset.
 
         This function gets the next downloaded file in which its rows start at the specified next_row_offset
-        in relation to the full result. File downloads are scheduled if not already, and once the correct
-        download handler is located, the function waits for the download status and returns the resulting file.
-        If there are no more downloads, a download was not successful, or the correct file could not be located,
-        this function shuts down the thread pool and returns None.
+        in relation to the full result. File downloads are scheduled if not already, and the file of the next
+        download handler is returned without waiting for its download: its record batches can be read as they
+        are downloaded, and reading them raises the error of a failed download.
+        If there are no more downloads, this function shuts down the thread pool and returns None.
 
         Args:
             next_row_offset (int): The offset of the starting row of the next file we want data from.
@@ -81,11 +81,7 @@ class ResultFileDownloadManager:
             self._shutdown_manager()
             return None
 
-        task = self._download_tasks.pop(0)
-        # Future's `result()` method will wait for the call to complete, and return
-        # the value returned by the call. If the call throws an exception - `result()`
-        # will throw the same exception
-        file = task.result()
+        file = self._download_tasks.pop(0).file
         if (next_row_offset < file.start_row_offset) or (
             next_row_offset > file.start_row_offset + file.row_count
         ):
@@ -120,8 +116,8 @@ class ResultFileDownloadManager:
                 statement_id=self.statement_id,
                 http_client=self._http_client,
             )
-            task = self._thread_pool.submit(handler.run)
-            self._download_tasks.append(task)
+            self._thread_pool.submit(handler.run)
+            self._download_tasks.append(handler)
 
     def add_link(self, link: TSparkArrowResultLink):
         """

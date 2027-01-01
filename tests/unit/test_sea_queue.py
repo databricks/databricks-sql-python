@@ -419,6 +419,60 @@ class TestSeaCloudFetchQueue:
             mock_chunk_link.row_offset
         )
 
+    def test_chunk_index_advances_per_file(self, mock_sea_client, ssl_options):
+        """
+        _current_chunk_index moves once per chunk when each chunk holds several batches.
+        Prevents skipped SEA chunks if it moved once per table read from a chunk.
+        """
+        pytest.importorskip("pyarrow")
+        from tests.unit.test_cloud_fetch_queue import (
+            RECORD_DESCRIPTION,
+            ids,
+            next_downloaded_files,
+            streamed_file,
+        )
+        from tests.unit.test_downloader import _record_batches
+
+        links = [
+            ExternalLink(
+                external_link=f"https://example.com/data/chunk{i}",
+                expiration="2099-01-01T00:00:00",
+                row_count=5,
+                byte_count=1024,
+                row_offset=5 * i,
+                chunk_index=i,
+                next_chunk_index=1 if i == 0 else None,
+                http_headers=None,
+            )
+            for i in range(2)
+        ]
+        files = [
+            streamed_file(_record_batches(2, 3, start=0), start_row_offset=0),
+            streamed_file(_record_batches(1, 4, start=5), start_row_offset=5),
+        ]
+        with next_downloaded_files(*files) as get_next_downloaded_file:
+            queue = SeaCloudFetchQueue(
+                result_data=ResultData(external_links=links),
+                max_download_threads=2,
+                ssl_options=ssl_options,
+                sea_client=mock_sea_client,
+                statement_id="test-statement-123",
+                total_chunk_count=2,
+                lz4_compressed=False,
+                description=RECORD_DESCRIPTION,
+                http_client=MagicMock(),
+            )
+            try:
+                assert queue._current_chunk_index == 1
+                assert ids(queue.next_n_rows(3)) == [0, 1, 2]
+                assert queue._current_chunk_index == 1
+                assert ids(queue.remaining_rows()) == list(range(3, 10))
+                assert queue._current_chunk_index == 2
+            finally:
+                queue.close()
+
+        assert [c.args[0] for c in get_next_downloaded_file.call_args_list] == [0, 5]
+
 
 class TestHybridDisposition:
     """Test suite for the Hybrid disposition handling in SeaResultSetQueueFactory."""
