@@ -95,7 +95,7 @@ to change without notice.
 | `oauth_scopes`                                      | `List[str]`          |   ❌   |   ✅   | `["sql","offline_access"]` for U2M | **Thrift ignores custom scopes** — it always uses the built-in scope set. Kernel honors custom scopes for U2M and M2M; an omitted M2M value uses the kernel's own default. |
 | `credentials_provider`                              | `CredentialsProvider`|   ✅   |   ✅   | `None`                    | Custom external credentials provider. Takes precedence over `access_token` and `auth_type` on both backends. On Kernel the connector's provider chain (header caching, token federation with `identity_federation_client_id`, exchange fallback) runs as on Thrift and supplies the headers for every kernel request; combining it with `oauth_client_secret` or `oauth_jwt_key_file` raises `NotSupportedError`. |
 | `identity_federation_client_id`                     | `str`                |   ✅   |   ✅   | `None`                    | Workload identity / token-federation client id (kernel support added in #910).                                                                                 |
-| `experimental_oauth_persistence`                    | `OAuthPersistence`   |   ✅   |   ❌   | `None`                    | **Thrift-only.** The kernel owns its own token lifecycle and does not accept a persistence store.                                                              |
+| `experimental_oauth_persistence`                    | `OAuthPersistence`   |   ✅   |   ✅   | `None`                    | **Kernel: U2M only** (`auth_type='databricks-oauth'` or `'azure-oauth'`). Replaces the kernel's on-disk token cache, so `oauth_token_cache_enabled` has no effect with it. Stores only the access and refresh tokens; the kernel takes the expiry from the access token. Tokens are keyed by the hostname the connector computes from `server_hostname`, as on Thrift, so `_port` and `_connection_uri` do not change the key. For in-house Databricks OAuth, a token saved by one backend is read by the other. `azure-oauth`, and `databricks-oauth` on Azure hosts outside the in-house domains, do not use the store: Thrift issues those tokens to a different client, so the kernel does not share them and logs a warning. On the kernel path a `read` error or timeout counts as a cache miss and a `persist` error is logged, where Thrift propagates them. The kernel may call `read` and `persist` from background threads during refresh, so implementations must be thread-safe. Needs a `databricks-sql-kernel` wheel with token store support; an older wheel raises `NotSupportedError`. Other auth types ignore it. |
 | `oauth_token_cache_enabled`                         | `bool \| None`       |   ❌   |   ✅   | `None`                    | **Kernel-only, U2M-only.** Controls whether the kernel persists OAuth U2M refresh tokens to disk (AES-256 encrypted, in the OS config dir — `~/Library/Application Support/databricks-sql-kernel/oauth/` on macOS, `~/.config/databricks-sql-kernel/oauth/` on Linux; requires databricks-sql-kernel PR #283). **Disabled by default:** when unset (None) or False, the connector disables on-disk persistence (tokens in-memory only, matching Thrift); True enables the cache. Omitting it does **not** inherit the kernel's enabled-by-default. Distinct from `experimental_oauth_persistence` — this toggles the kernel's built-in encrypted storage, not a pluggable callback.  |
 | `azure_client_id` / `azure_client_secret` / `azure_tenant_id` | `str` | ✅ | ✅ | `None` | Azure service-principal (Entra ID M2M), selected by `auth_type="azure-sp-m2m"`. On the kernel path the connector forwards these to the kernel, which owns Azure resolution (Entra v2.0 token endpoint + the Databricks-resource `.default` scope) (#919). **`azure_tenant_id` is optional on the kernel path too** — like Thrift, the kernel auto-discovers it from the workspace's `/aad/auth` redirect when omitted. |
 | `azure_workspace_resource_id`                       | `str`                |   ✅   |   ✅   | `None`                    | For `azure-sp-m2m`. When set, the SP **management token** (`X-Databricks-Azure-SP-Management-Token`) + `X-Databricks-Azure-Workspace-Resource-Id` header are sent, to authorize an SP that has an Azure RBAC role but is not a workspace member. Omit it for a workspace-member SP (the data token authenticates alone; no management token is fetched). Works on both the kernel and Thrift paths. |
@@ -221,16 +221,15 @@ are forwarded when supported by the installed kernel binding.
 ### Supported on Thrift, missing / ignored on Kernel
 
 1. Custom `credentials_provider` (rejected on the kernel path).
-2. `experimental_oauth_persistence` (custom OAuth token store).
-3. TLS-client-cert *authentication* (`_use_cert_as_auth`) — note the TLS
+2. TLS-client-cert *authentication* (`_use_cert_as_auth`) — note the TLS
    *transport* options (`_tls_*`) themselves **are** honored on both backends.
-4. Arrow-native rendering for `_use_arrow_native_decimals` /
+3. Arrow-native rendering for `_use_arrow_native_decimals` /
    `_use_arrow_native_timestamps` (complex types **are** forwarded).
-5. Retry fine-tuning beyond the four forwarded knobs: `_retry_delay_default`,
+4. Retry fine-tuning beyond the four forwarded knobs: `_retry_delay_default`,
    `_retry_dangerous_codes`, `_respect_server_retry_after_header`,
    `_retry_max_redirects`, `_enable_v3_retries`.
-6. `force_enable_telemetry`.
-7. `_pool_connections` does not configure the kernel-owned network stack.
+5. `force_enable_telemetry`.
+6. `_pool_connections` does not configure the kernel-owned network stack.
 
 ### Supported on Kernel, missing / ignored on Thrift
 

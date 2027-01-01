@@ -21,6 +21,7 @@ Tests verify:
 
 from __future__ import annotations
 
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -42,9 +43,15 @@ from databricks.sql.auth.authenticators import (
 )
 from databricks.sql.backend.kernel.auth_bridge import (
     _extract_bearer_token,
+    _KernelTokenStore,
     kernel_auth_kwargs,
 )
 from databricks.sql.exc import NotSupportedError, ProgrammingError
+from databricks.sql.experimental.oauth_persistence import (
+    OAuthPersistence,
+    OAuthPersistenceCache,
+    OAuthToken,
+)
 
 
 class _FakeOAuthProvider(AuthProvider):
@@ -1030,3 +1037,146 @@ class TestKernelScopesNormalization:
                     "oauth_scopes": 123,
                 },
             )
+
+
+class _RecordingPersistence(OAuthPersistence):
+    """Holds one token and records every hostname it is asked for."""
+
+    def __init__(self, token=None):
+        self.token = token
+        self.reads = []
+        self.persisted = []
+
+    def read(self, hostname):
+        self.reads.append(hostname)
+        return self.token
+
+    def persist(self, hostname, oauth_token):
+        self.persisted.append((hostname, oauth_token))
+        self.token = oauth_token
+
+
+class TestKernelTokenStoreForwarding:
+    """``experimental_oauth_persistence`` on the kernel's U2M branch becomes the
+    kernel ``token_store``. Other auth types ignore it, as Thrift does."""
+
+    @pytest.mark.parametrize("auth_type", ["databricks-oauth", "azure-oauth"])
+    def test_u2m_forwards_persistence_as_token_store(self, auth_type):
+        persistence = OAuthPersistenceCache()
+        kwargs = kernel_auth_kwargs(
+            _FakeOAuthProvider(),
+            {
+                "auth_type": auth_type,
+                "experimental_oauth_persistence": persistence,
+                "oauth_persistence_hostname": "https://dbc.example.com/",
+            },
+        )
+        store = kwargs.pop("token_store")
+        assert isinstance(store, _KernelTokenStore)
+        assert store._persistence is persistence
+        assert store._hostname == "https://dbc.example.com/"
+        assert kwargs["auth_type"] == "oauth-u2m"
+
+    def test_u2m_without_persistence_has_no_token_store(self):
+        kwargs = kernel_auth_kwargs(
+            _FakeOAuthProvider(), {"auth_type": "databricks-oauth"}
+        )
+        assert "token_store" not in kwargs
+
+    def test_m2m_ignores_persistence_as_on_thrift(self):
+        kwargs = kernel_auth_kwargs(
+            _FakeOAuthProvider(),
+            {
+                "oauth_client_id": "id",
+                "oauth_client_secret": "sec",
+                "experimental_oauth_persistence": OAuthPersistenceCache(),
+            },
+        )
+        assert kwargs["auth_type"] == "oauth-m2m"
+        assert "token_store" not in kwargs
+
+
+class TestKernelTokenStoreAdapter:
+    """The adapter maps the kernel's token JSON onto ``OAuthPersistence``. Only
+    the access and refresh tokens are stored, under the connector's hostname key
+    (the same key Thrift uses), never the kernel's host argument."""
+
+    HOST = "dbc-12345.cloud.databricks.com"
+    KEY = "https://dbc-12345.cloud.databricks.com/"
+
+    def _store(self, persistence):
+        return _KernelTokenStore(persistence, self.KEY)
+
+    def test_load_returns_access_and_refresh_tokens_as_kernel_json(self):
+        store = self._store(_RecordingPersistence(OAuthToken("access", "refresh")))
+        loaded = store.load(f"https://{self.HOST}", "client", ["sql"])
+        assert json.loads(loaded) == {
+            "access_token": "access",
+            "refresh_token": "refresh",
+        }
+
+    def test_load_miss_returns_none(self):
+        store = self._store(_RecordingPersistence())
+        assert store.load(f"https://{self.HOST}", "client", ["sql"]) is None
+
+    def test_load_sends_null_when_there_is_no_refresh_token(self):
+        store = self._store(_RecordingPersistence(OAuthToken("access", None)))
+        loaded = json.loads(store.load(f"https://{self.HOST}", "client", ["sql"]))
+        assert loaded == {"access_token": "access", "refresh_token": None}
+
+    def test_save_persists_only_access_and_refresh_tokens(self):
+        persistence = _RecordingPersistence()
+        store = self._store(persistence)
+        # The kernel's full token: the extra fields must not reach the store.
+        kernel_token = {
+            "access_token": "access",
+            "token_type": "Bearer",
+            "refresh_token": "refresh",
+            "expires_at": "2026-12-21T12:00:00Z",
+            "scopes": ["sql", "offline_access"],
+            "stale_threshold_seconds": 600,
+        }
+        store.save(f"https://{self.HOST}", "client", ["sql"], json.dumps(kernel_token))
+
+        hostname, token = persistence.persisted[0]
+        assert hostname == self.KEY
+        assert isinstance(token, OAuthToken)
+        assert (token.access_token, token.refresh_token) == ("access", "refresh")
+
+    def test_save_then_load_round_trips_the_tokens(self):
+        store = self._store(OAuthPersistenceCache())
+        store.save(
+            f"https://{self.HOST}",
+            "client",
+            ["sql"],
+            json.dumps({"access_token": "a", "refresh_token": "r"}),
+        )
+        loaded = json.loads(store.load(f"https://{self.HOST}", "client", ["sql"]))
+        assert loaded == {"access_token": "a", "refresh_token": "r"}
+
+    @pytest.mark.parametrize(
+        "kernel_host",
+        [
+            f"https://{HOST}",
+            f"https://{HOST}:8443",  # _port
+            "https://other.example.com",  # _connection_uri to another host
+            "http://127.0.0.1:1234",
+        ],
+    )
+    def test_kernel_host_argument_is_ignored(self, kernel_host):
+        persistence = _RecordingPersistence(OAuthToken("a", "r"))
+        store = self._store(persistence)
+        store.load(kernel_host, "client", ["sql"])
+        store.save(kernel_host, "client", ["sql"], json.dumps({"access_token": "a"}))
+        assert persistence.reads == [self.KEY]
+        assert [hostname for hostname, _ in persistence.persisted] == [self.KEY]
+
+    def test_token_persisted_by_thrift_is_loaded_by_the_kernel(self):
+        from databricks.sql.auth.auth import normalize_host_name
+
+        cache = OAuthPersistenceCache()
+        cache.persist(normalize_host_name(self.HOST), OAuthToken("a", "r"))
+        loaded = json.loads(
+            self._store(cache).load(f"https://{self.HOST}", "client", ["sql"])
+        )
+        assert loaded == {"access_token": "a", "refresh_token": "r"}

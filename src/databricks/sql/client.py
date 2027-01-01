@@ -268,6 +268,11 @@ class Connection:
                 restarts the end user will have to login again.
                 Note this is beta (private preview)
 
+                On the kernel backend (`use_kernel=True`) it stores the U2M tokens of
+                `auth_type='databricks-oauth'` or `'azure-oauth'` in place of the kernel's
+                on-disk cache. It needs a `databricks-sql-kernel` wheel with token store
+                support; an older wheel raises `NotSupportedError`. Other auth types ignore it.
+
                 For persisting the oauth token in a prod environment you should subclass and implement OAuthPersistence
 
                 from databricks.sql.experimental.oauth_persistence import OAuthPersistence, OAuthToken
@@ -318,10 +323,10 @@ class Connection:
                 tokens are held in memory only and the user must re-authenticate when the
                 process restarts.
                 Has no effect on the Thrift backend, which maintains its own token
-                lifecycle via `experimental_oauth_persistence`. This parameter is distinct
-                from the Thrift-only `experimental_oauth_persistence` — this controls the
-                kernel's built-in encrypted storage, whereas `experimental_oauth_persistence`
-                is a pluggable callback interface for Thrift-path custom storage.
+                lifecycle. This parameter is distinct from `experimental_oauth_persistence`:
+                this controls the kernel's built-in encrypted storage, whereas
+                `experimental_oauth_persistence` is a pluggable callback interface. When
+                `experimental_oauth_persistence` is set, it replaces this cache on the kernel.
             :param _use_arrow_native_complex_types: `bool`, optional
                 Controls whether a complex type field value is returned as a string or as a native Arrow type. Defaults to True.
                 When True:

@@ -20,7 +20,9 @@ The following auth shapes are supported on the kernel path:
   app bundle (``client_id`` + ``redirect_ports`` list, with the optional
   ``oauth_client_id`` / ``oauth_redirect_port`` overriding it) is
   forwarded to the kernel's ``auth_type='oauth-u2m'`` and the kernel
-  runs the browser flow itself.
+  runs the browser flow itself. A caller's ``experimental_oauth_persistence``
+  becomes the kernel's ``token_store`` (see ``_KernelTokenStore``), except for
+  Azure Entra OAuth, which the session leaves out.
 - **Azure Entra (Azure AD)** — the KERNEL is the Azure-aware auth core (it
   owns the endpoints, scopes, app ids, and tenant discovery); the binding
   forwards the selector + credentials and does not construct endpoints:
@@ -77,6 +79,7 @@ are available only from the raw kwargs.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -90,6 +93,7 @@ from databricks.sql.auth.auth import (
 from databricks.sql.auth.authenticators import AccessTokenAuthProvider, AuthProvider
 from databricks.sql.auth.token_federation import TokenFederationProvider
 from databricks.sql.exc import NotSupportedError, ProgrammingError
+from databricks.sql.experimental.oauth_persistence import OAuthPersistence, OAuthToken
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +181,39 @@ def _header_provider(auth_provider: AuthProvider) -> Callable[[], Dict[str, str]
         return headers
 
     return header_provider
+
+
+class _KernelTokenStore:
+    """Adapts the connector's ``OAuthPersistence`` to the kernel's token store.
+
+    The kernel exchanges its token as a JSON string. ``OAuthPersistence`` holds
+    only the access and refresh tokens, so only those are stored; the kernel
+    takes the expiry from the access token's JWT.
+
+    ``hostname`` is the connector's own key (``normalize_host_name`` of the
+    ``server_hostname`` argument, as on Thrift). The kernel's ``host`` argument
+    is ignored: ``_port`` and ``_connection_uri`` change it, and that would
+    split one workspace's tokens across keys.
+    """
+
+    def __init__(self, persistence: OAuthPersistence, hostname: str) -> None:
+        self._persistence = persistence
+        self._hostname = hostname
+
+    def load(self, host: str, client_id: str, scopes: list) -> Optional[str]:
+        token = self._persistence.read(self._hostname)
+        if token is None:
+            return None
+        return json.dumps(
+            {"access_token": token.access_token, "refresh_token": token.refresh_token}
+        )
+
+    def save(self, host: str, client_id: str, scopes: list, token_json: str) -> None:
+        stored = json.loads(token_json)
+        self._persistence.persist(
+            self._hostname,
+            OAuthToken(stored["access_token"], stored.get("refresh_token")),
+        )
 
 
 def kernel_auth_kwargs(
@@ -512,6 +549,13 @@ def kernel_auth_kwargs(
             # therefore an explicit ``oauth_token_cache_enabled=True``.
             "token_cache_enabled": opts.get("oauth_token_cache_enabled") is True,
         }
+        # A caller's OAuthPersistence replaces the kernel's disk cache, which
+        # the kernel then ignores (token_cache_enabled above has no effect).
+        persistence = opts.get("experimental_oauth_persistence")
+        if persistence is not None:
+            kwargs["token_store"] = _KernelTokenStore(
+                persistence, opts["oauth_persistence_hostname"]
+            )
         if federation_client_id:
             kwargs["identity_federation_client_id"] = federation_client_id
         return kwargs

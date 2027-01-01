@@ -3,6 +3,7 @@
 # Unreleased
 - Support `_proxy_auth_method="negotiate"` (Kerberos proxy authentication) on kernel connections. It requires the `requests-kerberos` package.
 - Support Volume `PUT`, `GET` and `REMOVE` on kernel connections (`use_kernel=True`), including `input_stream` uploads. Local paths must be within `staging_allowed_local_path`.
+- Support `experimental_oauth_persistence` for U2M OAuth (`auth_type='databricks-oauth'` or `'azure-oauth'`) on kernel connections (`use_kernel=True`). It requires a `databricks-sql-kernel` wheel with token store support; an older wheel raises `NotSupportedError`. `azure-oauth`, and `databricks-oauth` where Thrift uses Azure Entra, do not use the store on kernel connections (Thrift issues their tokens to a different client) and log a warning.
 
 # 4.11.0 (2026-12-09)
 - Upgrade Databricks SQL Kernel to 1.7.0, the first non-yanked kernel release on PyPI with support for `credentials_provider`, `_port`, `_connection_uri`, and `enable_query_result_lz4_compression` on kernel connections.
