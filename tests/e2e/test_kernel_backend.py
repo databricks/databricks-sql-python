@@ -21,9 +21,12 @@ Run from the connector repo root:
 
 from __future__ import annotations
 
+from datetime import date
+from decimal import Decimal
 import hashlib
 import io
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import math
 import select
 import socket
 import sys
@@ -276,6 +279,66 @@ def test_cursor_row_limit(conn, row_limit):
         cur.execute("SELECT id FROM range(10) ORDER BY id")
         expected = list(range(10 if row_limit is None else row_limit))
         assert [row[0] for row in cur.fetchall()] == expected
+
+
+_SCALAR_ROW = [
+    ("ti", "CAST(-128 AS TINYINT)", -128),
+    ("si", "CAST(32767 AS SMALLINT)", 32767),
+    ("i", "CAST(-2147483648 AS INT)", -2147483648),
+    ("bi", "CAST(9223372036854775807 AS BIGINT)", 9223372036854775807),
+    ("f", "CAST(1.5 AS FLOAT)", 1.5),
+    ("d", "CAST('NaN' AS DOUBLE)", math.nan),
+    (
+        "dec",
+        "CAST('-1234567890123456789012345678.9012345678' AS DECIMAL(38,10))",
+        Decimal("-1234567890123456789012345678.9012345678"),
+    ),
+    ("s", "'h\u00e9llo \u4e16\u754c'", "h\u00e9llo \u4e16\u754c"),
+    ("bin", "X'00FF'", b"\x00\xff"),
+    ("b", "true", True),
+    ("dt", "DATE'2026-12-26'", date(2026, 12, 26)),
+]
+
+
+@pytest.mark.parametrize("disable_pandas", [False, True])
+def test_scalar_row_values_round_trip(kernel_conn_params, monkeypatch, disable_pandas):
+    """Server-produced scalar columns convert natively to exact Python values.
+
+    The second row is all NULL. NaN becomes None only in pandas mode.
+    """
+    from databricks.sql.backend.kernel import result_set as kernel_result_set
+
+    converter = kernel_result_set._rows_from_arrow
+    assert (
+        converter is not None
+    ), "This test requires the kernel source revision in KERNEL_REV"
+    converted = []
+
+    def spy(table, fields, nan_as_none):
+        converted.append(table.num_rows)
+        return converter(table, fields, nan_as_none)
+
+    monkeypatch.setattr(kernel_result_set, "_rows_from_arrow", spy)
+    columns = ", ".join(
+        f"CASE WHEN k = 0 THEN {expr} END AS {name}" for name, expr, _ in _SCALAR_ROW
+    )
+    with sql.connect(**kernel_conn_params, _disable_pandas=disable_pandas) as c:
+        with c.cursor() as cur:
+            cur.execute(f"SELECT {columns} FROM VALUES (0), (1) AS t(k) ORDER BY k")
+            rows = cur.fetchall()
+
+    assert sum(converted) == 2, "rows did not go through the native converter"
+    assert len(rows) == 2
+    assert rows[0].__fields__ == tuple(name for name, _, _ in _SCALAR_ROW)
+    for value, (name, _, expected) in zip(rows[0], _SCALAR_ROW):
+        if name == "d" and not disable_pandas:
+            assert value is None
+        elif name == "d":
+            assert isinstance(value, float) and math.isnan(value)
+        else:
+            assert type(value) is type(expected), (name, value)
+            assert value == expected, name
+    assert tuple(rows[1]) == (None,) * len(_SCALAR_ROW)
 
 
 # ─── Logging (Rust kernel -> Python logging bridge) ──────────────────────────

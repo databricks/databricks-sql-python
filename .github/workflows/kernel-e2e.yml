@@ -357,6 +357,12 @@ jobs:
         # against the wheel built from KERNEL_REV.
         run: $CONNECTOR_VENV_PY -m pytest tests/unit/test_session.py -m realkernel -v
 
+      - name: Run real-kernel row conversion tests
+        # The default unit jobs fake the kernel module or deselect these, so
+        # compare the native row converter with the pandas and as_py row
+        # conversion against the wheel built from KERNEL_REV.
+        run: $CONNECTOR_VENV_PY -m pytest tests/unit/test_kernel_result_set.py -m realkernel -v
+
       - name: Run kernel e2e tests
         run: poetry run pytest tests/e2e/test_kernel_backend.py -v
 
