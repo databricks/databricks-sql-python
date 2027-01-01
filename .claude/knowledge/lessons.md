@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-11-18 -->
+<!-- distilled-through: 2026-12-18 -->
 
 ## Backend contracts and configuration
 - L-0001 (1×, log:2026-08-13): When changing cursor.description type_code strings, update every downstream conversion branch that matches them.
@@ -26,6 +26,7 @@
 - L-0021 (1×, #985): SQL LIKE escape handling depends on preceding backslash-run parity; a one-character negative lookbehind cannot establish JDBC equivalence.
 - L-0022 (2×, #1066 #1026): Validate integer options at the Python boundary: reject bool explicitly plus non-int and out-of-range values, test True alongside 0, negative, None, str and float, and clamp large values before native conversion.
 - L-0048 (1×, #1066): Inject connector-derived session_conf defaults only when the user has not set the key under any letter case; copy rather than mutate the mapping, and test both override casings plus non-mutation.
+- L-0088 (1×, #1088): Transaction docs/examples/tests must connect with ignore_transactions=False (default True makes commit a no-op and rollback raise NotSupportedError), run DDL before autocommit=False, and set TBLPROPERTIES delta.feature.catalogManaged='supported'.
 
 ## Results and lifecycle
 - L-0023 (2×, #1019): Verify server metadata and forwarded configuration behavior with live tests and an opposite-setting positive control; fabricated metadata or forwarding-only unit tests cannot establish server behavior.
@@ -57,3 +58,6 @@
 - L-0045 (1×, #1004): Recheck capability claims after tool upgrades; replacing version numbers inside old support statements does not validate them.
 - L-0046 (1×, #1013): Confirm targeted regression tests fail when their guarded check is removed; inject inputs where earlier sanitization cannot neutralize the case.
 - L-0047 (1×, #1045): Secret-bearing CI steps must run Python isolated or from a neutral directory, preventing checkout modules from shadowing trusted imports.
+
+## Docs and examples
+- L-0087 (1×, #1088): Runnable examples and live tests create fixture tables with plain CREATE TABLE (not IF NOT EXISTS), record each one once created, and drop only those in finally, so reruns never reuse stale rows, schemas or properties.
