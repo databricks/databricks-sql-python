@@ -248,12 +248,13 @@ class UnifiedHttpClient:
         return request_headers
 
     def _prepare_retry_policy(self):
-        """Set up the retry policy for the current request."""
-        if isinstance(self._retry_policy, DatabricksRetryPolicy):
-            # Set command type for HTTP requests to OTHER (not database commands)
-            self._retry_policy.command_type = CommandType.OTHER
-            # Start the retry timer for duration-based retry limits
-            self._retry_policy.start_retry_timer()
+        """Create request-local retry state without changing the shared template."""
+        retry_policy = self._retry_policy
+        if isinstance(retry_policy, DatabricksRetryPolicy):
+            retry_policy = retry_policy.new()
+            retry_policy.command_type = CommandType.OTHER
+            retry_policy.start_retry_timer()
+        return retry_policy
 
     @contextmanager
     def request_context(
@@ -281,8 +282,10 @@ class UnifiedHttpClient:
 
         request_headers = self._prepare_headers(headers)
 
-        # Prepare retry policy for this request
-        self._prepare_retry_policy()
+        # A request-local timer must not be reset by concurrent HTTP requests.
+        # Preserve caller-supplied retry overrides (including False).
+        if kwargs.get("retries") is None:
+            kwargs["retries"] = self._prepare_retry_policy()
 
         # Select appropriate pool manager based on target URL
         pool_manager = self._get_pool_manager_for_url(url)
