@@ -659,3 +659,19 @@ class TestInlineToNativeTransformer(object):
             query, _params, param_structure=ParameterStructure.NAMED
         )
         assert output == expected
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (float("nan"), "CAST('NaN' AS DOUBLE)"),
+        (float("inf"), "CAST('Infinity' AS DOUBLE)"),
+        (float("-inf"), "CAST('-Infinity' AS DOUBLE)"),
+    ],
+)
+def test_non_finite_floats_are_not_rendered_as_identifiers(value, expected):
+    assert (
+        inject_parameters("SELECT %(x)s", pe.escape_args({"x": value}))
+        == f"SELECT {expected}"
+    )
+    assert pe.escape_args([[value]]) == (f"ARRAY({expected})",)
