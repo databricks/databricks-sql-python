@@ -1432,7 +1432,7 @@ class Cursor:
 
         if r.status not in [OK, CREATED, NO_CONTENT, ACCEPTED]:
             # Decode response data for error message
-            error_text = r.data.decode() if r.data else ""
+            error_text = r.data.decode(errors="replace") if r.data else ""
             raise OperationalError(
                 f"Staging operation over HTTP was unsuccessful: {r.status}-{error_text}",
                 host_url=self.connection.session.host,
@@ -1503,7 +1503,7 @@ class Cursor:
         # Any 2xx or 3xx will evaluate r.ok == True
         if r.status >= 400:
             # Decode response data for error message
-            error_text = r.data.decode() if r.data else ""
+            error_text = r.data.decode(errors="replace") if r.data else ""
             raise OperationalError(
                 f"Staging operation over HTTP was unsuccessful: {r.status}-{error_text}",
                 host_url=self.connection.session.host,
@@ -1526,7 +1526,7 @@ class Cursor:
 
         if r.status >= 400:
             # Decode response data for error message
-            error_text = r.data.decode() if r.data else ""
+            error_text = r.data.decode(errors="replace") if r.data else ""
             raise OperationalError(
                 f"Staging operation over HTTP was unsuccessful: {r.status}-{error_text}",
                 host_url=self.connection.session.host,
