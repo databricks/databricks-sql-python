@@ -15,7 +15,7 @@ See `examples/parameters.py` in this repository for a runnable demo.
 
 ## Limitations
 
-- A query executed with native parameters can contain at most 255 parameter markers
+- A query executed with native parameters can contain at most 10,000 parameter markers
 - The maximum size of all parameterized values cannot exceed 1MB
 - For volume operations such as PUT, native parameters are not supported
 
@@ -267,7 +267,7 @@ To completely migrate, you need to [revise your SQL queries](#legacy-pyformat-pa
 
 You should only set `use_inline_params=True` in the following cases:
 
-1. Your client code passes more than 255 parameters in a single query execution
+1. Your client code passes more than 10,000 parameters in a single query execution
 2. Your client code passes parameter values greater than 1MB in a single query execution
 3. Your client code makes extensive use of [`%s` positional parameter markers](#s-paramstyle-usage-example)
 4. Your client code uses [sequences as parameter values](#passing-sequences-as-parameter-values)
