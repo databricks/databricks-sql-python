@@ -461,6 +461,8 @@ class Session:
         org_id = None
         source = None
 
+        # A fragment is not part of the request path or query.
+        http_path = http_path.partition("#")[0]
         if "?" in http_path:
             from urllib.parse import parse_qs
 

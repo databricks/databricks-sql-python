@@ -319,6 +319,18 @@ class TestSpogHeaders:
         )
         assert result == {"x-databricks-org-id": "6051921418418893"}
 
+    def test_fragment_after_workspace_id(self):
+        result = Session._extract_spog_headers(
+            "/sql/1.0/warehouses/abc123?o=12345#details", []
+        )
+        assert result == {"x-databricks-org-id": "12345"}
+
+    def test_fragment_is_not_a_query(self):
+        result = Session._extract_spog_headers(
+            "/sql/1.0/warehouses/abc123#details?o=12345", []
+        )
+        assert result == {}
+
     def test_no_query_param_returns_empty(self):
         result = Session._extract_spog_headers("/sql/1.0/warehouses/abc123", [])
         assert result == {}
