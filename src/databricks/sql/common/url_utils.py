@@ -30,8 +30,8 @@ def normalize_host_with_protocol(host: str) -> str:
     if not host or not host.strip():
         raise ValueError("Host cannot be None or empty")
 
-    # Remove trailing slashes
-    host = host.rstrip("/")
+    # Strip whitespace from pasted URLs before checking the scheme and suffix.
+    host = host.strip().rstrip("/")
 
     # Add protocol if not present (case-insensitive check)
     host_lower = host.lower()

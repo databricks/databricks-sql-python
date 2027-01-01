@@ -40,6 +40,16 @@ class TestSession:
         "enable_telemetry": False,
     }
 
+    def test_pasted_hostname_is_trimmed_before_thrift_setup(self):
+        args = dict(self.DUMMY_CONNECTION_ARGS, server_hostname="  example.com\n")
+        with patch("databricks.sql.session.ThriftDatabricksClient") as backend:
+            conn = databricks.sql.connect(**args)
+            try:
+                assert backend.call_args.kwargs["server_hostname"] == "example.com"
+                assert conn.session.host == "example.com"
+            finally:
+                conn.close()
+
     @pytest.mark.parametrize(
         "backend_kwargs, backend_name",
         [

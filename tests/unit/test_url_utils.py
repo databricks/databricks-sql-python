@@ -1,4 +1,5 @@
 """Tests for URL utility functions."""
+
 import pytest
 from databricks.sql.common.url_utils import normalize_host_with_protocol
 
@@ -9,6 +10,8 @@ class TestNormalizeHostWithProtocol:
     @pytest.mark.parametrize(
         "input_url,expected_output",
         [
+            ("  myserver.com:443/ ", "https://myserver.com:443"),
+            ("\tHTTPS://MyServer.COM///\n", "https://MyServer.COM"),
             ("myserver.com", "https://myserver.com"),  # Add https://
             ("https://myserver.com", "https://myserver.com"),  # No duplicate
             ("http://localhost:8080", "http://localhost:8080"),  # Preserve http://
