@@ -196,6 +196,8 @@ def wrap_kernel_exception(what: str, exc: BaseException) -> Exception:
         return reraise_kernel_error(exc)
     if isinstance(exc, Error):
         return exc
+    # PyO3 conversion errors can echo credential bytes; keep arbitrary
+    # exception details out of the public message.
     return OperationalError(
-        f"Unexpected error from databricks_sql_kernel during {what}: {exc!r}"
+        f"Unexpected error from databricks_sql_kernel during {what}"
     )
