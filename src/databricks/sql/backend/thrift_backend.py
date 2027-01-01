@@ -826,7 +826,7 @@ class ThriftDatabricksClient(DatabricksClient):
                 if field.metadata and b"Spark:DataType:SqlName" in field.metadata:
                     sql_type = field.metadata.get(b"Spark:DataType:SqlName")
                     logical_type = re.fullmatch(
-                        rb"(variant|geometry|geography)(?:\([^()]*\))?",
+                        rb"(variant|geometry|geography|time)(?:\([^()]*\))?",
                         sql_type.strip(),
                         re.IGNORECASE,
                     )

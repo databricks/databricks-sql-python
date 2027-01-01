@@ -33,6 +33,9 @@ from databricks.sql.backend.kernel.type_mapping import (
         (pa.large_binary(), "binary"),
         (pa.date32(), "date"),
         (pa.timestamp("us"), "timestamp"),
+        (pa.time32("ms"), "time"),
+        (pa.time64("us"), "time"),
+        (pa.time64("ns"), "time"),
         (pa.list_(pa.int32()), "array"),
         (pa.large_list(pa.int32()), "array"),
         (pa.struct([("a", pa.int32())]), "struct"),
@@ -145,6 +148,74 @@ def test_description_recovers_complex_type_name_from_metadata(metadata_value, ex
     assert desc[0][1] == expected
 
 
+def test_description_recovers_time_type_name_from_metadata():
+    """TIME columns arrive over SEA as time32/time64, or as Utf8 in
+    an empty-result manifest whose physical schema carries no TIME
+    shape. The kernel annotates the field with
+    ``databricks.type_name=TIME``; ``description`` must report
+    ``time`` rather than the raw Arrow spelling (``time64[ns]``) or
+    ``string``. Mirrors the Thrift backend, which recovers TIME from
+    the ``Spark:DataType:SqlName`` Arrow metadata."""
+    schema = pa.schema(
+        [
+            pa.field(
+                "t",
+                pa.time64("ns"),
+                metadata={b"databricks.type_name": b"TIME"},
+            ),
+            # Empty-manifest shape: Utf8 physical type, logical TIME
+            # in metadata — the DATATYPE-044 zero-row case.
+            pa.field(
+                "e",
+                pa.string(),
+                metadata={b"databricks.type_name": b"TIME"},
+            ),
+            # Declared precision rides along in the metadata value.
+            pa.field(
+                "p",
+                pa.string(),
+                metadata={b"databricks.type_name": b"TIME(6)"},
+            ),
+            # Plain time64 without metadata still reports ``time``
+            # via the Arrow shape — the DATATYPE-044 NULL-only case
+            # when no logical-type metadata is present.
+            pa.field("n", pa.time64("us")),
+            # Plain Utf8 without the metadata stays ``string``.
+            pa.field("s", pa.string()),
+        ]
+    )
+    desc = description_from_arrow_schema(schema)
+    assert [d[1] for d in desc] == ["time", "time", "time", "time", "string"]
+
+
+@pytest.mark.parametrize(
+    "metadata_value, expected",
+    [
+        (b"TIME", "time"),
+        (b"time", "time"),
+        (b"Time", "time"),
+        (b"TIME(6)", "time"),
+    ],
+)
+def test_description_recovers_time_type_name_case_and_precision(
+    metadata_value, expected
+):
+    """``databricks.type_name`` matching is case-insensitive and
+    tolerates a declared precision, matching the Thrift backend's
+    SqlName remap (``TIME`` / ``TIME(6)`` / ``time(3)``)."""
+    schema = pa.schema(
+        [
+            pa.field(
+                "t",
+                pa.string(),
+                metadata={b"databricks.type_name": metadata_value},
+            ),
+        ]
+    )
+    desc = description_from_arrow_schema(schema)
+    assert desc[0][1] == expected
+
+
 @pytest.mark.parametrize(
     "metadata_value, expected",
     [
@@ -227,6 +298,7 @@ def test_description_non_decimal_columns_have_none_precision_scale():
             ("i", pa.int64()),
             ("s", pa.string()),
             ("ts", pa.timestamp("us")),
+            ("t", pa.time64("ns")),
         ]
     )
     desc = description_from_arrow_schema(schema)
