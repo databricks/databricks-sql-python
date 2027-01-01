@@ -311,3 +311,14 @@ class TestDbsqlParameter:
 
         inferred_type = dbsql_parameter_from_primitive(prim.value)
         assert isinstance(inferred_type, _type)
+
+
+def test_nested_void_values():
+    param = ArrayParameter([None, "None", {"key": None}]).as_tspark_param()
+    missing, literal, mapping = param.arguments
+    assert missing.type == "VOID"
+    assert missing.value is None
+    assert literal.type == "STRING"
+    assert literal.value == "None"
+    assert mapping.arguments[1].type == "VOID"
+    assert mapping.arguments[1].value is None
