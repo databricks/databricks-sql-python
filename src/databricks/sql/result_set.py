@@ -130,10 +130,14 @@ class ResultSet(ABC):
         )
 
         res = df.to_numpy(na_value=None, dtype="object")
-        rows = []
-        for start in range(0, len(res), 1024):
-            rows += _create_rows(ResultRow, res[start : start + 1024].tolist())
-        return rows
+        if res.shape[1] == 0:
+            # zip(*[]) yields no rows, so keep one empty row per table row.
+            return _create_rows(ResultRow, res.tolist())
+        # One tolist() per column instead of one per row; zip() then yields each
+        # row as a tuple of the same objects that res[i].tolist() would return.
+        columns = res.T.tolist()
+        del df, res
+        return _create_rows(ResultRow, zip(*columns))
 
     @property
     def rownumber(self):
