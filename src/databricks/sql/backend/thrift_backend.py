@@ -607,7 +607,7 @@ class ThriftDatabricksClient(DatabricksClient):
             if not response.canUseMultipleCatalogs:
                 raise InvalidServerResponseError(
                     "Unexpected response from server: Trying to set initial catalog to {}, "
-                    + "but server does not support multiple catalogs.".format(catalog),  # type: ignore
+                    "but server does not support multiple catalogs.".format(catalog),
                     host_url=self._host,
                 )
 
