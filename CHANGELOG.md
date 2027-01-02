@@ -3,6 +3,8 @@
 # Unreleased
 - Support `_proxy_auth_method="negotiate"` (Kerberos proxy authentication) on kernel connections. It requires the `requests-kerberos` package.
 - Support Volume `PUT`, `GET` and `REMOVE` on kernel connections (`use_kernel=True`), including `input_stream` uploads. Local paths must be within `staging_allowed_local_path`.
+- Fix: transport failures (connection refused, proxy/tunnel errors) on the Thrift backend raise `RequestError` (`OperationalError`) instead of a raw `urllib3` exception.
+- Fix: an explicitly empty `access_token` raises `No valid authentication settings! access_token is empty` instead of silently starting the interactive browser OAuth login, including when a known Reyden warehouse skips Thrift. Explicit `auth_type`, `credentials_provider` and certificate authentication still take precedence.
 
 # 4.11.0 (2026-12-09)
 - Upgrade Databricks SQL Kernel to 1.7.0, the first non-yanked kernel release on PyPI with support for `credentials_provider`, `_port`, `_connection_uri`, and `enable_query_result_lz4_compression` on kernel connections.
